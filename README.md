@@ -32,6 +32,16 @@ So the borrowed part is finding conflicts early, with a dependency graph in the 
 
 In six alternating pairs at Zipf 1.0 and 1,200 offered TPS (`benchmarks/live/results-paired.jsonl`), median valid throughput rose from **477 TPS** on stock Fabric to **610 TPS** with both changes (+28%). The patched build won all six pairs, by 22% to 49%.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/live/charts/paired-dark.svg">
+  <img alt="Valid transactions per second for six pairs of runs. Both changes beat stock Fabric in every pair, by 22 to 49 percent." src="benchmarks/live/charts/paired-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/live/charts/block-contents-dark.svg">
+  <img alt="Full transactions reaching a block per 20-second run. Stock: 9,931 valid and 4,218 failed. Both changes: 12,705 valid and 361 failed." src="benchmarks/live/charts/block-contents-light.svg">
+</picture>
+
 | Median per 20-second run | Stock | Both changes |
 |---|---|---|
 | Valid transactions | 9,931 | 12,705 |
@@ -40,7 +50,15 @@ In six alternating pairs at Zipf 1.0 and 1,200 offered TPS (`benchmarks/live/res
 
 Transactions rejected early still fail for the client, which has to retry. The benefit is that Fabric spends its time on ones that can succeed.
 
-Across all four variants (`benchmarks/live/results.jsonl`, median of 3 runs per cell, from `python3 benchmarks/live/summarize.py`):
+To see which change matters, each one also ran alone (`benchmarks/live/results.jsonl`, three runs each):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/live/charts/variants-dark.svg">
+  <img alt="Valid transactions per second by variant at 600, 1,200 and 2,000 offered. All are level at 600. Above that, the endorser cache and both changes lead." src="benchmarks/live/charts/variants-light.svg">
+</picture>
+
+<details>
+<summary>All numbers, including low contention</summary>
 
 | Zipf | Offered TPS | Variant | Valid TPS, median (range) | Valid share of full transactions | Valid share of submitted |
 |---|---|---|---|---|---|
@@ -60,6 +78,8 @@ Across all four variants (`benchmarks/live/results.jsonl`, median of 3 runs per 
 | 1.0 | 2000 | orderer | 366 (345-378) | 84% | 41% |
 | 1.0 | 2000 | endorser | 505 (456-512) | 95% | 52% |
 | 1.0 | 2000 | both | 485 (460-518) | 97% | 52% |
+
+</details>
 
 There is no gain at 600 TPS, below saturation. Above saturation, most of the gain comes from the endorser cache. Stock varied a lot between runs in this sweep, so the paired run above is the fairer comparison.
 
@@ -83,6 +103,7 @@ Requires Docker, Node 22+, Python 3.9+, `jq`, `git`, and about 10 GB of free dis
 benchmarks/live/setup.sh
 python3 benchmarks/live/run.py
 python3 benchmarks/live/summarize.py
+python3 benchmarks/live/charts.py
 ```
 
 `run.py` takes about 45 minutes and appends to `benchmarks/live/results.jsonl`. The paired comparison was run with:
