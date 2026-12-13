@@ -1,56 +1,78 @@
 # fabric-parblockchain
 
-A Spring 2020 research project at the UCSB Distributed Systems Lab: can Hyperledger Fabric 1.4.7 stop wasting work on transactions that are going to fail?
+A Spring 2020 student research project at the UCSB Distributed Systems Lab on stopping Hyperledger Fabric from wasting work on transactions that will fail validation because of key conflicts.
 
-**Status: finished.** The 2020 version had some missing pieces. The orderer half has since been filled in and tested at the block cutter, not on a live network.
+The 2020 version had some missing pieces. Those pieces are now filled in and tested on a live Fabric 2.5.16 network.
 
-## The problem
+## The problem and the two ideas
 
-Fabric executes transactions, orders them into blocks, then validates them. If a transaction read a key that an earlier transaction in the block wrote, it fails validation after the network has already signed, ordered and shipped it. When many clients update the same few keys, most of a block can be wasted.
+Fabric executes a transaction, endorses it, orders it into a block, and only then validates whether an earlier transaction changed a key it read. When many clients hit the same keys, the network burns time signing, ordering, and shipping transactions that are already doomed.
 
-## The plan
+This repo pairs two changes:
 
-1. **Endorser:** remember recently touched keys and flag conflicting transactions before they are signed.
-2. **Orderer:** drop transactions that cannot succeed, and reorder the rest so reads come before writes.
-3. **Parallel execution**, as in ParBlockchain. This was never started, so the repo name promises more than it delivers.
+1. **Orderer reordering and early abort**, adapted from [Fabric++](https://bigdata.uni-saarland.de/publications/mod485-sharma.pdf): before cutting a block, the orderer reorders transactions so reads precede writes and rejects doomed ones. Each rejected transaction is replaced with a header-only stub so the peer still records a failure and the client gets an answer.
+2. **Endorser cache:** a cache on one peer rejects proposals that read a key with an uncommitted write. Entries clear once the writer commits, or after 5 seconds.
 
 ## Results
 
-These numbers come from 20,000 synthetic SmallBank-style transactions sent through the real block cutter, with 100 transactions per block and 10,000 accounts. "Before" is the 2020 version, where conflict detection was not yet active.
+In six alternating pairs at Zipf 1.0 and 1,200 offered TPS (`benchmarks/live/results-paired.jsonl`), median valid throughput rose from **477 TPS** on stock Fabric to **610 TPS** with both changes (+28%). The patched build won all six pairs, by 22% to 49%.
 
-| Contention (Zipf) | Valid per block, before | Valid per block, after | Total valid, before | Total valid, after |
-|---|---|---|---|---|
-| 1.01 | 69.8 | 99.9 | 13,952 | 14,291 |
-| 1.20 | 50.1 | 99.4 | 10,011 | 10,439 |
-| 1.50 | 28.6 | 99.4 | 5,712 | 6,463 |
+Across all four variants (`benchmarks/live/results.jsonl`, median of 3 runs per cell, from `python3 benchmarks/live/summarize.py`):
 
-Blocks stop carrying doomed transactions, but only 2–13% more transactions succeed. Most conflicts are two updates to the same key, and no ordering saves both.
+| Zipf | Offered TPS | Variant | Valid TPS, median (range) | Valid share of full transactions | Valid share of submitted |
+|---|---|---|---|---|---|
+| 0.0 | 1200 | stock | 679 (657-810) | 93% | 75% |
+| 0.0 | 1200 | orderer | 733 (696-791) | 97% | 79% |
+| 0.0 | 1200 | endorser | 765 (739-786) | 100% | 79% |
+| 0.0 | 1200 | both | 787 (771-839) | 100% | 81% |
+| 1.0 | 600 | stock | 380 (364-396) | 69% | 66% |
+| 1.0 | 600 | orderer | 391 (367-392) | 92% | 66% |
+| 1.0 | 600 | endorser | 361 (356-368) | 95% | 63% |
+| 1.0 | 600 | both | 383 (381-386) | 99% | 66% |
+| 1.0 | 1200 | stock | 317 (313-496) | 77% | 34% |
+| 1.0 | 1200 | orderer | 367 (366-422) | 86% | 41% |
+| 1.0 | 1200 | endorser | 466 (461-470) | 95% | 49% |
+| 1.0 | 1200 | both | 504 (465-507) | 97% | 53% |
+| 1.0 | 2000 | stock | 307 (282-491) | 71% | 32% |
+| 1.0 | 2000 | orderer | 366 (345-378) | 84% | 41% |
+| 1.0 | 2000 | endorser | 505 (456-512) | 95% | 52% |
+| 1.0 | 2000 | both | 485 (460-518) | 97% | 52% |
 
-This is not a throughput result. It counts conflicts within a block and ignores stale reads across blocks, signatures, networking and consensus.
+There is no gain at 600 TPS, below saturation. Above saturation, most of the gain comes from the endorser cache. Stock varied a lot between runs in this sweep, so the paired run above is the fairer comparison.
 
-## What is still missing
+**Likely explanation:** under overload, stock latency rises, the two peers' state drifts apart, and endorsements disagree. The endorser cache sheds doomed work early before it clogs the rest of the pipeline.
 
-- Clients are told `SUCCESS` for transactions the orderer later drops.
-- The endorser cache needs a rewrite.
-- There is no live benchmark. The Caliper configuration in `benchmarks/` is from 2020 and has not been revived.
+## Limits
 
-## Running the tests
+- Everything ran on one MacBook Air (M2) with the load generator next to a 6-CPU, 8 GB VM holding two peers and one orderer, so absolute TPS means little.
+- The workload is a synthetic SmallBank-style mix over 10,000 accounts with 100 transactions per block.
+- The cache runs on one gateway peer; using several gateways would require routing each key to the same peer (untested).
+- Clients whose proposals are rejected must retry.
+- A write that is endorsed but never submitted blocks its key for up to 5 seconds.
+- The cache is a filter, not a guarantee. A few conflicts slip past it, such as when a block commits between simulation and the check, and Fabric's normal validation still catches them.
+- ParBlockchain-style parallel execution was never built, so the repo name promises more than it delivers.
 
-Fabric 1.4 predates Go modules, so it has to live in a `GOPATH`. This works with Go 1.22:
+## How to run
+
+Requires Docker, Node 22+, Python 3.9+, `jq`, `git`, and about 10 GB of free disk.
 
 ```sh
-git clone -b earlyAbort https://github.com/homatthew/fabric "$(go env GOPATH)/src/github.com/hyperledger/fabric"
-cd "$(go env GOPATH)/src/github.com/hyperledger/fabric"
-GO111MODULE=off go test -v -run 'Conflict|SmallBank' ./orderer/common/blockcutter
+benchmarks/live/setup.sh
+python3 benchmarks/live/run.py
+python3 benchmarks/live/summarize.py
+```
+
+`run.py` takes about 45 minutes and appends to `benchmarks/live/results.jsonl`. The paired comparison was run with:
+
+```sh
+python3 benchmarks/live/run.py --variants stock both --loads 1.0:1200 --repeats 6 --output results-paired.jsonl
 ```
 
 ## Where things are
 
-- `fabric`: submodule of [`homatthew/fabric`](https://github.com/homatthew/fabric/tree/earlyAbort), branch `earlyAbort`
-  - `orderer/common/blockcutter/blockcutter.go`: conflict detection and reordering
-  - `core/endorser/endorser.go`: the unfinished endorser cache
-- `benchmarks/caliper`: 2020 Caliper setup
-- `benchmarks/saarlandbm`: benchmark from the Fabric++ authors
+- `benchmarks/live/fabric-v2.5.16.patch`: the complete Fabric 2.5.16 patch (orderer and endorser cache), alongside the live benchmark scripts and results.
+- `fabric`: submodule of [`homatthew/fabric`](https://github.com/homatthew/fabric/tree/earlyAbort) (branch `earlyAbort`), the original Fabric 1.4.7 fork with only the orderer half. It drops rejected transactions without telling the client.
+- `benchmarks/caliper` and `benchmarks/saarlandbm`: the 2020 benchmark setups.
 
 ## Related work
 
