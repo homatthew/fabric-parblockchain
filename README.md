@@ -1,79 +1,73 @@
 # fabric-parblockchain
-Research Project for UCSB Distributed Systems Lab built during Spring 2020
-This project is built on top of Hyperledger Fabric v1.4.7 which includes throughput optimizations based on early aborts to improve throughput.
 
-- ### Project Description:
-  The unique features of blockchain such as transparency, provenance, fault tolerance, and authenticity are used by many systems to deploy a wide range of distributed applications such as supply chain management and healthcare in a permissioned setting. Distributed applications, however, require high performance in terms of throughput and latency. The performance aspect of permission blockchains has been addressed in several studies such as Hyperledger Fabric and ParBlockchain. The goal of this project is to improve the performance of Hyperledger Fabric using the technique that has been presented in ParBlockchain permissioned blockchain.
+A Spring 2020 research project at the UCSB Distributed Systems Lab: can Hyperledger Fabric 1.4.7 stop wasting work on transactions that are going to fail?
 
-## Code Structure
-* `fabric-sdk-node` - Modified Fabric-node-sdk
-* `build-network` - Scripts to start and stop network locally
-* `benchmarks` - Contains Caliper v0.3.1 configuration and other benchmark scripts
-* `fabric` - Modified Fabric 1.4.7 implementing the following features:
-  * Endorserer read-write set short term memory
-  * Orderers abort WW and reorders WR conflicts
-  * __Note: This should folder chould contain repo  `homatthew/fabric` on branch `earlyAbort`__ 
-  
-## Important Files in fabric
-* Endorser `fabric/core/endorser/`
-  * `endorser.go` - Add memory for RW set. Current implementation has RW-sets expire after 2 minutes. 
-    * SimulateProposal() - Add write-set to temporary memory after simulation
-  * `support.go` - Methods to interact with peer code from endorser. Can use this in the future to remove rw-sets upon validation.
-* Commiter `fabric/core/committer/committer.go`
-  * CommitWithPvtData() - CommitWithPvtData block and private data into the ledger
-* Orderer - `fabric/orderer`
-  * NOTE: To understand the data-flow of ordering, please read `orderer/consensus/consensus.go` first
-  * `common/blockcutter/blockcutter.go` - 
-  * `common/server/main.go` - 
-  * `common/broadcast/broadcast.go` - Initial handling of messages within ordering
-    * ProcessMessage() - calls Ordered() from blockcutter
-  * `common/consensus/etcdraft` - directory for raft consensus protocol
-    * `chain.go` - Chain defines a way to inject messages for ordering.
-  
-* Validator - `fabric/core/peer` (Future Implementation of parallel validation could happen here)
-  * `peer.go` - implementation of validator peer
-    * _type chainSupport_ 
-      * Struct to access ledger from peer
-      * Apply() - Validates and updates the ledger
+**Status: finished.** The 2020 version had some missing pieces. The orderer half has since been filled in and tested at the block cutter, not on a live network.
 
-## Fabric Tutorials
-1. Official Starting Guide - https://hyperledger-fabric.readthedocs.io/en/release-1.4/getting_started.html
-2. Commercial paper tutorial - https://hyperledger-fabric.readthedocs.io/en/release-1.4/tutorial/commercial_paper.html
-3. Caliper Installation - https://hyperledger.github.io/caliper/v0.3.1/installing-caliper
+## The problem
 
-## Installation 
-1. Install all prerequisites listed at https://hyperledger-fabric.readthedocs.io/en/release-1.4/prereqs.html
-2. Copy contents from `fabric` repo/submodule to `$GOPATH/src/github.com/hyperledger/fabric`
-4. Run the tests using the scripts and README instructions inside Benchmark
+Fabric executes transactions, orders them into blocks, then validates them. If a transaction read a key that an earlier transaction in the block wrote, it fails validation after the network has already signed, ordered and shipped it. When many clients update the same few keys, most of a block can be wasted.
 
-## Compilation
-- The Fabric docker images can be built by running `make dist-clean all` in the root directory of `$GOPATH/src/github.com/hyperledger/fabric`
- - Further information about how to run unit-tests and build https://hyperledger-fabric.readthedocs.io/en/release-1.4/dev-setup/build.html
- - When adding new external packages to the project, copy the package to `fabric/vendor` and manually add entry to the `Gopkg.toml`.
+## The plan
 
-## Benchmark Choice
-* My results are  done using Hyperledger  Caliper
-* Other papers tend to build their own benchmarking tools due to lacking features of caliper. Some of these features have since been added such as:
-  * enabling long-term benchmarks
-  * charting capabilities
-  * repeatability, i.e., it can be re-executed in a deterministic way whenever necessary
-* __However__, Caliper only includes by default simpler rate controllers (Uniform, linear, deterministic)
-* Future Work: Implement custom controller that does poisson or other distribution
+1. **Endorser:** remember recently touched keys and flag conflicting transactions before they are signed.
+2. **Orderer:** drop transactions that cannot succeed, and reorder the rest so reads come before writes.
+3. **Parallel execution**, as in ParBlockchain. This was never started, so the repo name promises more than it delivers.
 
-  
-## Other Related Work / Papers
-- Blurring the Lines between Blockchains and Database Systems: the Case of Hyperledger Fabric (Saarland University)
-  - Paper: https://bigdata.uni-saarland.de/publications/mod485-sharma.pdf
-  - Code: https://github.com/sh-ankur/fabric
-  - Benchmark: https://github.com/sh-ankur/benchmark-fabric
-- FastFabric: Scaling Hyperledger Fabric to 20,000 Transactions per Second (UWaterloo)
-  - Paper: https://arxiv.org/pdf/1901.00910.pdf
-  - Code/Benchmark: https://github.com/cgorenflo/fabric
-- Scaling Hyperledger Fabric Using Pipelined Execution and Sparse Peers (IBM India)
-  - Paper: https://arxiv.org/pdf/2003.05113.pdf
-  - Code: N/a
-  - Benchmark: https://github.com/thakkarparth007/fabric-load-gen
+## Results
 
+These numbers come from 20,000 synthetic SmallBank-style transactions sent through the real block cutter, with 100 transactions per block and 10,000 accounts. "Before" is the 2020 version, where conflict detection was not yet active.
+
+| Contention (Zipf) | Valid per block, before | Valid per block, after | Total valid, before | Total valid, after |
+|---|---|---|---|---|
+| 1.01 | 69.8 | 99.9 | 13,952 | 14,291 |
+| 1.20 | 50.1 | 99.4 | 10,011 | 10,439 |
+| 1.50 | 28.6 | 99.4 | 5,712 | 6,463 |
+
+Blocks stop carrying doomed transactions, but only 2–13% more transactions succeed. Most conflicts are two updates to the same key, and no ordering saves both.
+
+This is not a throughput result. It counts conflicts within a block and ignores stale reads across blocks, signatures, networking and consensus.
+
+## What is still missing
+
+- Clients are told `SUCCESS` for transactions the orderer later drops.
+- The endorser cache needs a rewrite.
+- There is no live benchmark. The Caliper configuration in `benchmarks/` is from 2020 and has not been revived.
+
+## Running the tests
+
+Fabric 1.4 predates Go modules, so it has to live in a `GOPATH`. This works with Go 1.22:
+
+```sh
+git clone -b earlyAbort https://github.com/homatthew/fabric "$(go env GOPATH)/src/github.com/hyperledger/fabric"
+cd "$(go env GOPATH)/src/github.com/hyperledger/fabric"
+GO111MODULE=off go test -v -run 'Conflict|SmallBank' ./orderer/common/blockcutter
+```
+
+## Where things are
+
+- `fabric`: submodule of [`homatthew/fabric`](https://github.com/homatthew/fabric/tree/earlyAbort), branch `earlyAbort`
+  - `orderer/common/blockcutter/blockcutter.go`: conflict detection and reordering
+  - `core/endorser/endorser.go`: the unfinished endorser cache
+- `benchmarks/caliper`: 2020 Caliper setup
+- `benchmarks/saarlandbm`: benchmark from the Fabric++ authors
+
+## Related work
+
+Before or during this project:
+
+- [ParBlockchain](https://arxiv.org/abs/1902.01457) (2019): orders first, then executes using a dependency graph
+- [Fabric++](https://bigdata.uni-saarland.de/publications/mod485-sharma.pdf) (2019, [code](https://github.com/sh-ankur/fabric)): reordering and early aborts; the closest ancestor of this code
+- [XOX Fabric](https://arxiv.org/abs/1906.11229) (2019): handling contention on hot keys
+- [FastFabric](https://arxiv.org/abs/1901.00910) (2019, [code](https://github.com/cgorenflo/fabric)): scaling Fabric to 20,000 transactions per second
+- [FabricSharp](https://arxiv.org/abs/2003.10064) (March 2020): aborts unserializable transactions before ordering
+- [Pipelined Execution and Sparse Peers](https://arxiv.org/abs/2003.05113) (March 2020): faster validation and commit
+
+Later, on the endorser cache idea:
+
+- [Early Detection for MVCC Conflicts in Hyperledger Fabric](https://arxiv.org/abs/2301.06181) (2023)
+- [Performance Optimization of High-Conflict Transactions](https://arxiv.org/abs/2407.19732) (2024): explains why per-peer caches can disagree
 
 ## License
-Hyperledger Project source code files are made available under the Apache License, Version 2.0 (Apache-2.0), located in the LICENSE file. Hyperledger Project documentation files are made available under the Creative Commons Attribution 4.0 International License (CC-BY-4.0), available at http://creativecommons.org/licenses/by/4.0/.
+
+Hyperledger Project source code files are made available under the Apache License, Version 2.0 (Apache-2.0). Hyperledger Project documentation files are made available under the [Creative Commons Attribution 4.0 International License](http://creativecommons.org/licenses/by/4.0/).
