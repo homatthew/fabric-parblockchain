@@ -1,5 +1,5 @@
 diff --git a/core/endorser/endorser.go b/core/endorser/endorser.go
-index 72cbb93..b21b4bf 100644
+index 72cbb93..41a8a23 100644
 --- a/core/endorser/endorser.go
 +++ b/core/endorser/endorser.go
 @@ -9,6 +9,7 @@ package endorser
@@ -18,7 +18,21 @@ index 72cbb93..b21b4bf 100644
  }
  
  // call specified chaincode (system or user)
-@@ -411,6 +413,16 @@ func (e *Endorser) ProcessProposalSuccessfullyOrError(up *UnpackedProposal) (*pb
+@@ -366,6 +368,13 @@ func (e *Endorser) ProcessProposal(ctx context.Context, signedProp *pb.SignedPro
+ 	return pResp, nil
+ }
+ 
++func (e *Endorser) ReserveInFlight(channelID, txID string, simulationResult []byte) error {
++	if e.InFlightWrites == nil {
++		return nil
++	}
++	return e.InFlightWrites.Reserve(channelID, txID, simulationResult)
++}
++
+ func (e *Endorser) ProcessProposalSuccessfullyOrError(up *UnpackedProposal) (*pb.ProposalResponse, error) {
+ 	txParams := &ccprovider.TransactionParams{
+ 		ChannelID:  up.ChannelHeader.ChannelId,
+@@ -411,6 +420,16 @@ func (e *Endorser) ProcessProposalSuccessfullyOrError(up *UnpackedProposal) (*pb
  		return nil, errors.WithMessage(err, "error in simulation")
  	}
  
@@ -37,10 +51,10 @@ index 72cbb93..b21b4bf 100644
  		return nil, errors.Wrap(err, "failed to marshal chaincode event")
 diff --git a/core/endorser/inflight.go b/core/endorser/inflight.go
 new file mode 100644
-index 0000000..5b5453d
+index 0000000..da951f7
 --- /dev/null
 +++ b/core/endorser/inflight.go
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,161 @@
 +/*
 +Copyright IBM Corp. All Rights Reserved.
 +
@@ -78,38 +92,55 @@ index 0000000..5b5453d
 +	return fmt.Sprintf("key %q has an uncommitted write from transaction %s", c.Key, c.TxID)
 +}
 +
-+type InFlightWrites struct {
-+	ttl       time.Duration
-+	committed func(channelID, txID string) bool
-+	now       func() time.Time
++const unsubmittedTTL = 100 * time.Millisecond
 +
-+	mutex    sync.Mutex
-+	writers  map[inFlightKey]inFlightWrite
-+	byExpiry []inFlightWrite
++type InFlightWrites struct {
++	ttl            time.Duration
++	unsubmittedTTL time.Duration
++	committed      func(channelID, txID string) bool
++	now            func() time.Time
++
++	mutex             sync.Mutex
++	writers           map[inFlightKey]inFlightWrite
++	byExpiry          []inFlightWrite
++	provisionalExpiry []inFlightWrite
 +}
 +
 +func NewInFlightWrites(ttl time.Duration, committed func(channelID, txID string) bool) *InFlightWrites {
++	provisional := unsubmittedTTL
++	if ttl < provisional {
++		provisional = ttl
++	}
 +	return &InFlightWrites{
-+		ttl:       ttl,
-+		committed: committed,
-+		now:       time.Now,
-+		writers:   map[inFlightKey]inFlightWrite{},
++		ttl:            ttl,
++		unsubmittedTTL: provisional,
++		committed:      committed,
++		now:            time.Now,
++		writers:        map[inFlightKey]inFlightWrite{},
 +	}
 +}
 +
-+func (w *InFlightWrites) Admit(channelID, txID string, simulationResult []byte) (*InFlightConflict, error) {
-+	rwset := &rwsetutil.TxRwSet{}
-+	if err := rwset.FromProtoBytes(simulationResult); err != nil {
-+		return nil, err
++func (w *InFlightWrites) Reserve(channelID, txID string, simulationResult []byte) error {
++	_, writes, err := decodeKeys(channelID, simulationResult)
++	if err != nil {
++		return err
 +	}
-+	var reads, writes []inFlightKey
-+	for _, ns := range rwset.NsRwSets {
-+		for _, read := range ns.KvRwSet.Reads {
-+			reads = append(reads, inFlightKey{channelID, ns.NameSpace, read.Key})
-+		}
-+		for _, write := range ns.KvRwSet.Writes {
-+			writes = append(writes, inFlightKey{channelID, ns.NameSpace, write.Key})
-+		}
++	if len(writes) == 0 {
++		return nil
++	}
++
++	w.mutex.Lock()
++	defer w.mutex.Unlock()
++	now := w.now()
++	w.expire(now)
++	w.record(txID, writes, now.Add(w.ttl), &w.byExpiry)
++	return nil
++}
++
++func (w *InFlightWrites) Admit(channelID, txID string, simulationResult []byte) (*InFlightConflict, error) {
++	reads, writes, err := decodeKeys(channelID, simulationResult)
++	if err != nil {
++		return nil, err
 +	}
 +	if len(writes) == 0 {
 +		return nil, nil
@@ -119,6 +150,30 @@ index 0000000..5b5453d
 +	defer w.mutex.Unlock()
 +	now := w.now()
 +	w.expire(now)
++	if conflict := w.findConflict(channelID, txID, reads); conflict != nil {
++		return conflict, nil
++	}
++	w.record(txID, writes, now.Add(w.unsubmittedTTL), &w.provisionalExpiry)
++	return nil, nil
++}
++
++func decodeKeys(channelID string, simulationResult []byte) (reads, writes []inFlightKey, err error) {
++	rwset := &rwsetutil.TxRwSet{}
++	if err := rwset.FromProtoBytes(simulationResult); err != nil {
++		return nil, nil, err
++	}
++	for _, ns := range rwset.NsRwSets {
++		for _, read := range ns.KvRwSet.Reads {
++			reads = append(reads, inFlightKey{channelID, ns.NameSpace, read.Key})
++		}
++		for _, write := range ns.KvRwSet.Writes {
++			writes = append(writes, inFlightKey{channelID, ns.NameSpace, write.Key})
++		}
++	}
++	return reads, writes, nil
++}
++
++func (w *InFlightWrites) findConflict(channelID, txID string, reads []inFlightKey) *InFlightConflict {
 +	for _, key := range reads {
 +		writer, found := w.writers[key]
 +		if !found || writer.txID == txID {
@@ -128,31 +183,45 @@ index 0000000..5b5453d
 +			delete(w.writers, key)
 +			continue
 +		}
-+		return &InFlightConflict{Key: key.key, TxID: writer.txID}, nil
++		return &InFlightConflict{Key: key.key, TxID: writer.txID}
 +	}
++	return nil
++}
++
++func (w *InFlightWrites) record(txID string, writes []inFlightKey, expires time.Time, queue *[]inFlightWrite) {
 +	for _, key := range writes {
-+		write := inFlightWrite{inFlightKey: key, txID: txID, expires: now.Add(w.ttl)}
++		write := inFlightWrite{inFlightKey: key, txID: txID, expires: expires}
 +		w.writers[key] = write
-+		w.byExpiry = append(w.byExpiry, write)
++		*queue = append(*queue, write)
 +	}
-+	return nil, nil
 +}
 +
 +func (w *InFlightWrites) expire(now time.Time) {
-+	for len(w.byExpiry) > 0 && !now.Before(w.byExpiry[0].expires) {
-+		oldest := w.byExpiry[0]
++	w.expireQueue(now, &w.provisionalExpiry)
++	w.expireQueue(now, &w.byExpiry)
++}
++
++func (w *InFlightWrites) expireQueue(now time.Time, queue *[]inFlightWrite) {
++	q := *queue
++	for len(q) > 0 && !now.Before(q[0].expires) {
++		oldest := q[0]
 +		if w.writers[oldest.inFlightKey] == oldest {
 +			delete(w.writers, oldest.inFlightKey)
 +		}
-+		w.byExpiry = w.byExpiry[1:]
++		q = q[1:]
++	}
++	if len(q) == 0 {
++		*queue = nil
++	} else {
++		*queue = q
 +	}
 +}
 diff --git a/core/endorser/inflight_test.go b/core/endorser/inflight_test.go
 new file mode 100644
-index 0000000..6d9b187
+index 0000000..1d964e7
 --- /dev/null
 +++ b/core/endorser/inflight_test.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,99 @@
 +/*
 +Copyright IBM Corp. All Rights Reserved.
 +
@@ -221,6 +290,37 @@ index 0000000..6d9b187
 +	require.NoError(t, err)
 +	require.Nil(t, conflict)
 +}
++
++func TestProvisionalExpiryAndPromoteOnReserve(t *testing.T) {
++	now := time.Unix(0, 0)
++	w := NewInFlightWrites(5*time.Second, func(_, _ string) bool { return false })
++	w.now = func() time.Time { return now }
++
++	conflict, err := w.Admit("ch", "rogue", simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++
++	conflict, err = w.Admit("ch", "honest1", simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Equal(t, &InFlightConflict{Key: "a", TxID: "rogue"}, conflict)
++
++	now = now.Add(unsubmittedTTL)
++	conflict, err = w.Admit("ch", "honest2", simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++
++	require.NoError(t, w.Reserve("ch", "honest2", simulated(t, []string{"a"}, []string{"a"})))
++
++	now = now.Add(unsubmittedTTL)
++	conflict, err = w.Admit("ch", "honest3", simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Equal(t, &InFlightConflict{Key: "a", TxID: "honest2"}, conflict)
++
++	now = now.Add(5 * time.Second)
++	conflict, err = w.Admit("ch", "honest4", simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++}
 diff --git a/internal/peer/node/start.go b/internal/peer/node/start.go
 index 688b27d..5406c35 100644
 --- a/internal/peer/node/start.go
@@ -238,6 +338,205 @@ index 688b27d..5406c35 100644
  
  	// deploy system chaincodes
  	for _, cc := range []scc.SelfDescribingSysCC{lsccInst, csccInst, qsccInst, lifecycleSCC} {
+diff --git a/internal/pkg/gateway/gateway.go b/internal/pkg/gateway/gateway.go
+index 60b30b9..a1500ca 100644
+--- a/internal/pkg/gateway/gateway.go
++++ b/internal/pkg/gateway/gateway.go
+@@ -8,6 +8,7 @@ package gateway
+ import (
+ 	"context"
+ 
++	"github.com/hyperledger/fabric-protos-go/common"
+ 	peerproto "github.com/hyperledger/fabric-protos-go/peer"
+ 	"github.com/hyperledger/fabric/common/flogging"
+ 	"github.com/hyperledger/fabric/core/peer"
+@@ -18,6 +19,7 @@ import (
+ 	"github.com/hyperledger/fabric/internal/pkg/gateway/config"
+ 	"github.com/hyperledger/fabric/internal/pkg/gateway/ledger"
+ 	"github.com/hyperledger/fabric/internal/pkg/peer/orderers"
++	"github.com/hyperledger/fabric/protoutil"
+ 	"google.golang.org/grpc"
+ )
+ 
+@@ -33,6 +35,10 @@ type Server struct {
+ 	ledgerProvider ledger.Provider
+ }
+ 
++type inFlightReserver interface {
++	ReserveInFlight(channelID, txID string, simulationResult []byte) error
++}
++
+ type EndorserServerAdapter struct {
+ 	Server peerproto.EndorserServer
+ }
+@@ -41,6 +47,37 @@ func (e *EndorserServerAdapter) ProcessProposal(ctx context.Context, req *peerpr
+ 	return e.Server.ProcessProposal(ctx, req)
+ }
+ 
++func (e *EndorserServerAdapter) ReserveInFlight(channelID, txID string, simulationResult []byte) error {
++	if reserver, ok := e.Server.(inFlightReserver); ok {
++		return reserver.ReserveInFlight(channelID, txID, simulationResult)
++	}
++	return nil
++}
++
++func (gs *Server) reserveLocalInFlight(txn *common.Envelope) {
++	if gs.registry == nil || gs.registry.localEndorser == nil {
++		return
++	}
++	reserver, ok := gs.registry.localEndorser.client.(inFlightReserver)
++	if !ok {
++		return
++	}
++	header, err := protoutil.ChannelHeader(txn)
++	if err != nil {
++		return
++	}
++	action, err := protoutil.GetActionFromEnvelopeMsg(txn)
++	if err != nil || action == nil || len(action.Results) == 0 {
++		return
++	}
++	if gs.registry.systemChaincodes.IsSysCC(action.GetChaincodeId().GetName()) {
++		return
++	}
++	if err := reserver.ReserveInFlight(header.ChannelId, header.TxId, action.Results); err != nil {
++		gs.logger.Debugw("Could not record in-flight writes", "txID", header.TxId, "error", err)
++	}
++}
++
+ type CommitFinder interface {
+ 	TransactionStatus(ctx context.Context, channelName string, transactionID string) (*commit.Status, error)
+ }
+diff --git a/internal/pkg/gateway/submit.go b/internal/pkg/gateway/submit.go
+index bf63a06..6b4a88c 100644
+--- a/internal/pkg/gateway/submit.go
++++ b/internal/pkg/gateway/submit.go
+@@ -79,6 +79,7 @@ func (gs *Server) Submit(ctx context.Context, request *gp.SubmitRequest) (*gp.Su
+ 
+ 		status := response.GetStatus()
+ 		if status == common.Status_SUCCESS {
++			gs.reserveLocalInFlight(txn)
+ 			return &gp.SubmitResponse{}, nil
+ 		}
+ 
+diff --git a/internal/pkg/gateway/submit_inflight_test.go b/internal/pkg/gateway/submit_inflight_test.go
+new file mode 100644
+index 0000000..ac40c3e
+--- /dev/null
++++ b/internal/pkg/gateway/submit_inflight_test.go
+@@ -0,0 +1,112 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package gateway
++
++import (
++	"sync"
++	"testing"
++
++	"github.com/hyperledger/fabric-protos-go/common"
++	gp "github.com/hyperledger/fabric-protos-go/gateway"
++	"github.com/hyperledger/fabric-protos-go/peer"
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/protoutil"
++	"github.com/stretchr/testify/require"
++)
++
++type recordingReserver struct {
++	peer.EndorserClient
++	mu       sync.Mutex
++	reserved []string
++}
++
++func (r *recordingReserver) ReserveInFlight(channelID, txID string, simulationResult []byte) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.reserved = append(r.reserved, channelID+":"+txID)
++	return nil
++}
++
++func TestGatewaySubmitReservesInFlightOnlyOnSuccess(t *testing.T) {
++	makeEnvelope := func(ccName, txID string) *common.Envelope {
++		builder := rwsetutil.NewRWSetBuilder()
++		builder.AddToReadSet(ccName, "k", nil)
++		builder.AddToWriteSet(ccName, "k", []byte("v"))
++		simRes, err := builder.GetTxSimulationResults()
++		require.NoError(t, err)
++		rwsetBytes, err := simRes.GetPubSimulationBytes()
++		require.NoError(t, err)
++		action := protoutil.MarshalOrPanic(&peer.ChaincodeAction{
++			Results:     rwsetBytes,
++			ChaincodeId: &peer.ChaincodeID{Name: ccName},
++		})
++		prp := protoutil.MarshalOrPanic(&peer.ProposalResponsePayload{Extension: action})
++		capBytes := protoutil.MarshalOrPanic(&peer.ChaincodeActionPayload{
++			Action: &peer.ChaincodeEndorsedAction{ProposalResponsePayload: prp},
++		})
++		txBytes := protoutil.MarshalOrPanic(&peer.Transaction{
++			Actions: []*peer.TransactionAction{{Payload: capBytes}},
++		})
++		chdr := protoutil.MarshalOrPanic(&common.ChannelHeader{
++			Type:      int32(common.HeaderType_ENDORSER_TRANSACTION),
++			ChannelId: "mychannel",
++			TxId:      txID,
++		})
++		payload := protoutil.MarshalOrPanic(&common.Payload{
++			Header: &common.Header{ChannelHeader: chdr},
++			Data:   txBytes,
++		})
++		return &common.Envelope{Payload: payload, Signature: []byte("sig")}
++	}
++
++	t.Run("reserves the signed transaction after orderer accepts", func(t *testing.T) {
++		rec := &recordingReserver{}
++		test := prepareTest(t, &testDef{
++			plan: endorsementPlan{
++				"g1": {{endorser: localhostMock, height: 3}},
++			},
++			postSetup: func(t *testing.T, def *preparedTest) {
++				rec.EndorserClient = def.server.registry.localEndorser.client
++				def.server.registry.localEndorser.client = rec
++			},
++		})
++		_, err := test.server.Submit(test.ctx, &gp.SubmitRequest{
++			ChannelId:           "mychannel",
++			TransactionId:       "tx-claimed-by-client",
++			PreparedTransaction: makeEnvelope("smallbank", "tx-ok"),
++		})
++		require.NoError(t, err)
++		rec.mu.Lock()
++		defer rec.mu.Unlock()
++		require.Equal(t, []string{"mychannel:tx-ok"}, rec.reserved)
++	})
++
++	t.Run("does not reserve when orderer rejects", func(t *testing.T) {
++		rec := &recordingReserver{}
++		test := prepareTest(t, &testDef{
++			plan: endorsementPlan{
++				"g1": {{endorser: localhostMock, height: 3}},
++			},
++			endpointDefinition: &endpointDef{
++				ordererStatus: int32(common.Status_BAD_REQUEST),
++			},
++			postSetup: func(t *testing.T, def *preparedTest) {
++				rec.EndorserClient = def.server.registry.localEndorser.client
++				def.server.registry.localEndorser.client = rec
++			},
++		})
++		_, err := test.server.Submit(test.ctx, &gp.SubmitRequest{
++			ChannelId:           "mychannel",
++			TransactionId:       "tx-bad",
++			PreparedTransaction: makeEnvelope("smallbank", "tx-bad"),
++		})
++		require.Error(t, err)
++		rec.mu.Lock()
++		defer rec.mu.Unlock()
++		require.Empty(t, rec.reserved)
++	})
++}
 diff --git a/orderer/common/blockcutter/blockcutter.go b/orderer/common/blockcutter/blockcutter.go
 index c4e06d1..55986d2 100644
 --- a/orderer/common/blockcutter/blockcutter.go
