@@ -4,7 +4,7 @@ A Spring 2020 student research project at the UCSB Distributed Systems Lab on st
 
 The 2020 version had some missing pieces. Those pieces are now filled in and tested on a live Fabric 2.5.16 network.
 
-**Net benefit:** when Fabric is overloaded and many transactions fight over the same keys, it commits 28% more valid transactions per second, and the full transactions that reach a block only to fail drop by 91%. When Fabric is not overloaded, throughput stays the same.
+**Net benefit:** when Fabric is overloaded and many transactions fight over the same keys, it commits 28% to 43% more valid transactions per second, and the full transactions that reach a block only to fail drop by at least 77%. When Fabric is not overloaded, throughput stays the same.
 
 ## The problem and the two ideas
 
@@ -13,7 +13,7 @@ Fabric executes a transaction, endorses it, orders it into a block, and only the
 This repo pairs two changes:
 
 1. **Orderer reordering and early abort**, adapted from [Fabric++](https://bigdata.uni-saarland.de/publications/mod485-sharma.pdf): before cutting a block, the orderer reorders transactions so reads precede writes and rejects doomed ones. Each rejected transaction is replaced with a header-only stub so the peer still records a failure and the client gets an answer.
-2. **Endorser cache:** a cache on one peer rejects proposals that read a key with an uncommitted write. Entries clear once the writer commits, or after 5 seconds.
+2. **Endorser cache:** a cache on one peer rejects proposals that read a key with an uncommitted write. An endorsed write holds its key for 100 ms. Once the transaction is submitted, the hold lasts until it commits, up to 5 seconds.
 
 ## What comes from ParBlockchain
 
@@ -30,27 +30,27 @@ So the borrowed part is finding conflicts early, with a dependency graph in the 
 
 ## Results
 
-In six alternating pairs at Zipf 1.0 and 1,200 offered TPS (`benchmarks/live/results-paired.jsonl`), median valid throughput rose from **477 TPS** on stock Fabric to **610 TPS** with both changes (+28%). The patched build won all six pairs, by 22% to 49%.
+In six alternating pairs at Zipf 1.0 and 1,200 offered TPS (`benchmarks/live/results-paired.jsonl`), median valid throughput rose from **434 TPS** on stock Fabric to **618 TPS** with both changes (+43%). The patched build won all six pairs, by 34% to 58%. The gain depends on how well stock does that day: two earlier six-round sessions, with a 5-second hold from the start, gave +28% and +32%.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/live/charts/paired-dark.svg">
-  <img alt="Valid transactions per second for six pairs of runs. Both changes beat stock Fabric in every pair, by 22 to 49 percent." src="benchmarks/live/charts/paired-light.svg">
+  <img alt="Valid transactions per second for six pairs of runs. Both changes beat stock Fabric in every pair, by 34 to 58 percent." src="benchmarks/live/charts/paired-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/live/charts/block-contents-dark.svg">
-  <img alt="Full transactions reaching a block per 20-second run. Stock: 9,931 valid and 4,218 failed. Both changes: 12,705 valid and 361 failed." src="benchmarks/live/charts/block-contents-light.svg">
+  <img alt="Full transactions reaching a block per 20-second run. Stock: 9,068 valid and 3,226 failed. Both changes: 12,813 valid and 758 failed." src="benchmarks/live/charts/block-contents-light.svg">
 </picture>
 
 | Median per 20-second run | Stock | Both changes |
 |---|---|---|
-| Valid transactions | 9,931 | 12,705 |
-| Full transactions that reached a block and failed | 4,218 | 361 |
-| Valid share of full transactions | 70% | 97% |
+| Valid transactions | 9,068 | 12,813 |
+| Full transactions that reached a block and failed | 3,226 | 758 |
+| Valid share of full transactions | 74% | 94% |
 
 Transactions rejected early still fail for the client, which has to retry. The benefit is that Fabric spends its time on ones that can succeed.
 
-To see which change matters, each one also ran alone (`benchmarks/live/results.jsonl`, three runs each):
+To see which change matters, each one also ran alone (`benchmarks/live/results.jsonl`, three runs each, measured before the 100 ms hold was added):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/live/charts/variants-dark.svg">
@@ -85,13 +85,30 @@ There is no gain at 600 TPS, below saturation. Above saturation, most of the gai
 
 **Likely explanation:** under overload, stock latency rises, the two peers' state drifts apart, and endorsements disagree. The endorser cache sheds doomed work early before it clogs the rest of the pipeline.
 
+## What else was tried
+
+Each idea was compared with the endorser cache on one peer, at Zipf 1.0 and 1,200 offered TPS.
+
+| Idea | Median valid TPS | Without it | Kept |
+|---|---|---|---|
+| Hold a key for 100 ms until its transaction is submitted, while a client reserves hot keys 20 times a second and never submits | 614 | 555 | Yes, won all six pairs |
+| Wait up to 250 ms for a busy key instead of rejecting | 612 | 617 | No, a tie |
+| Cache on both peers, clients pick a peer by rendezvous hashing on the first account | 528 | 604 | No |
+| Cache on both peers, clients pick a peer at random | 473 | 604 | No |
+
+Rendezvous hashing beat a random split, but one peer beat both. Both organizations must endorse every transaction here, so splitting clients saves no execution work, and each cache then misses some conflicts in transactions that touch two accounts.
+
+A peer restart was also tested, with rendezvous routing and a policy that needs only one organization. Throughput held while the peer was down (688 before, 679 during). When it came back, two of three runs collapsed to about 200 TPS, because clients returned to it while it was still about 130 blocks behind. Routing across peers would have to wait until a returning peer has caught up.
+
+The raw numbers are in `benchmarks/live/results-{unsubmitted,queue,routing,restart}.jsonl`. The code for the rejected ideas is not included.
+
 ## Limits
 
 - Everything ran on one MacBook Air (M2) with the load generator next to a 6-CPU, 8 GB VM holding two peers and one orderer, so absolute TPS means little.
 - The workload is a synthetic SmallBank-style mix over 10,000 accounts with 100 transactions per block.
-- The cache runs on one gateway peer; using several gateways would require routing each key to the same peer (untested).
+- The cache runs on one gateway peer; spreading clients over several gateways was slower in every setup tried.
 - Clients whose proposals are rejected must retry.
-- A write that is endorsed but never submitted blocks its key for up to 5 seconds.
+- A write that is endorsed but never submitted blocks its key for 100 ms, so a client that keeps hammering one key can still hold it. Clients that take longer than 100 ms to submit, or that skip the gateway, lose some of the protection.
 - The cache is a filter, not a guarantee. A few conflicts slip past it, such as when a block commits between simulation and the check, and Fabric's normal validation still catches them.
 - There is no ParBlockchain-style parallel execution, so the repo name promises more than it delivers.
 
