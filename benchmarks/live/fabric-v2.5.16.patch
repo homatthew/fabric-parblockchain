@@ -1,0 +1,556 @@
+diff --git a/core/endorser/endorser.go b/core/endorser/endorser.go
+index 72cbb93..b21b4bf 100644
+--- a/core/endorser/endorser.go
++++ b/core/endorser/endorser.go
+@@ -9,6 +9,7 @@ package endorser
+ import (
+ 	"context"
+ 	"fmt"
++	"net/http"
+ 	"strconv"
+ 	"time"
+ 
+@@ -101,6 +102,7 @@ type Endorser struct {
+ 	Support                Support
+ 	PvtRWSetAssembler      PvtRWSetAssembler
+ 	Metrics                *Metrics
++	InFlightWrites         *InFlightWrites
+ }
+ 
+ // call specified chaincode (system or user)
+@@ -411,6 +413,16 @@ func (e *Endorser) ProcessProposalSuccessfullyOrError(up *UnpackedProposal) (*pb
+ 		return nil, errors.WithMessage(err, "error in simulation")
+ 	}
+ 
++	if e.InFlightWrites != nil && res.Status < shim.ERRORTHRESHOLD && !e.Support.IsSysCC(up.ChaincodeName) {
++		conflict, err := e.InFlightWrites.Admit(up.ChannelID(), up.TxID(), simulationResult)
++		if err != nil {
++			return nil, err
++		}
++		if conflict != nil {
++			return &pb.ProposalResponse{Response: &pb.Response{Status: http.StatusConflict, Message: conflict.String()}}, nil
++		}
++	}
++
+ 	cceventBytes, err := CreateCCEventBytes(ccevent)
+ 	if err != nil {
+ 		return nil, errors.Wrap(err, "failed to marshal chaincode event")
+diff --git a/core/endorser/inflight.go b/core/endorser/inflight.go
+new file mode 100644
+index 0000000..5b5453d
+--- /dev/null
++++ b/core/endorser/inflight.go
+@@ -0,0 +1,106 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package endorser
++
++import (
++	"fmt"
++	"sync"
++	"time"
++
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++)
++
++type inFlightKey struct {
++	channelID string
++	namespace string
++	key       string
++}
++
++type inFlightWrite struct {
++	inFlightKey
++	txID    string
++	expires time.Time
++}
++
++type InFlightConflict struct {
++	Key  string
++	TxID string
++}
++
++func (c *InFlightConflict) String() string {
++	return fmt.Sprintf("key %q has an uncommitted write from transaction %s", c.Key, c.TxID)
++}
++
++type InFlightWrites struct {
++	ttl       time.Duration
++	committed func(channelID, txID string) bool
++	now       func() time.Time
++
++	mutex    sync.Mutex
++	writers  map[inFlightKey]inFlightWrite
++	byExpiry []inFlightWrite
++}
++
++func NewInFlightWrites(ttl time.Duration, committed func(channelID, txID string) bool) *InFlightWrites {
++	return &InFlightWrites{
++		ttl:       ttl,
++		committed: committed,
++		now:       time.Now,
++		writers:   map[inFlightKey]inFlightWrite{},
++	}
++}
++
++func (w *InFlightWrites) Admit(channelID, txID string, simulationResult []byte) (*InFlightConflict, error) {
++	rwset := &rwsetutil.TxRwSet{}
++	if err := rwset.FromProtoBytes(simulationResult); err != nil {
++		return nil, err
++	}
++	var reads, writes []inFlightKey
++	for _, ns := range rwset.NsRwSets {
++		for _, read := range ns.KvRwSet.Reads {
++			reads = append(reads, inFlightKey{channelID, ns.NameSpace, read.Key})
++		}
++		for _, write := range ns.KvRwSet.Writes {
++			writes = append(writes, inFlightKey{channelID, ns.NameSpace, write.Key})
++		}
++	}
++	if len(writes) == 0 {
++		return nil, nil
++	}
++
++	w.mutex.Lock()
++	defer w.mutex.Unlock()
++	now := w.now()
++	w.expire(now)
++	for _, key := range reads {
++		writer, found := w.writers[key]
++		if !found || writer.txID == txID {
++			continue
++		}
++		if w.committed(channelID, writer.txID) {
++			delete(w.writers, key)
++			continue
++		}
++		return &InFlightConflict{Key: key.key, TxID: writer.txID}, nil
++	}
++	for _, key := range writes {
++		write := inFlightWrite{inFlightKey: key, txID: txID, expires: now.Add(w.ttl)}
++		w.writers[key] = write
++		w.byExpiry = append(w.byExpiry, write)
++	}
++	return nil, nil
++}
++
++func (w *InFlightWrites) expire(now time.Time) {
++	for len(w.byExpiry) > 0 && !now.Before(w.byExpiry[0].expires) {
++		oldest := w.byExpiry[0]
++		if w.writers[oldest.inFlightKey] == oldest {
++			delete(w.writers, oldest.inFlightKey)
++		}
++		w.byExpiry = w.byExpiry[1:]
++	}
++}
+diff --git a/core/endorser/inflight_test.go b/core/endorser/inflight_test.go
+new file mode 100644
+index 0000000..6d9b187
+--- /dev/null
++++ b/core/endorser/inflight_test.go
+@@ -0,0 +1,68 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package endorser
++
++import (
++	"testing"
++	"time"
++
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/stretchr/testify/require"
++)
++
++func simulated(t *testing.T, reads, writes []string) []byte {
++	builder := rwsetutil.NewRWSetBuilder()
++	for _, key := range reads {
++		builder.AddToReadSet("cc", key, nil)
++	}
++	for _, key := range writes {
++		builder.AddToWriteSet("cc", key, []byte("value"))
++	}
++	results, err := builder.GetTxSimulationResults()
++	require.NoError(t, err)
++	bytes, err := results.GetPubSimulationBytes()
++	require.NoError(t, err)
++	return bytes
++}
++
++func TestInFlightWrites(t *testing.T) {
++	key := []string{"k"}
++	committed := map[string]bool{}
++	now := time.Unix(0, 0)
++	w := NewInFlightWrites(time.Second, func(_, txID string) bool { return committed[txID] })
++	w.now = func() time.Time { return now }
++	admitted := func(channelID, txID string, reads, writes []string) bool {
++		conflict, err := w.Admit(channelID, txID, simulated(t, reads, writes))
++		require.NoError(t, err)
++		return conflict == nil
++	}
++
++	require.True(t, admitted("ch", "first", key, key))
++	require.False(t, admitted("ch", "second", key, key))
++	require.True(t, admitted("ch", "first", key, key), "endorsing the same transaction again")
++	require.True(t, admitted("other", "elsewhere", key, key), "same key on another channel")
++	require.True(t, admitted("ch", "query", key, nil), "read-only transaction")
++
++	committed["first"] = true
++	require.True(t, admitted("ch", "third", key, key), "after the writer commits")
++	require.False(t, admitted("ch", "fourth", key, key))
++
++	now = now.Add(time.Second)
++	require.True(t, admitted("ch", "fifth", key, key), "after the writer expires")
++}
++
++func TestRejectedProposalReservesNothing(t *testing.T) {
++	w := NewInFlightWrites(time.Minute, func(_, _ string) bool { return false })
++	_, err := w.Admit("ch", "first", simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	conflict, err := w.Admit("ch", "second", simulated(t, []string{"a"}, []string{"a", "b"}))
++	require.NoError(t, err)
++	require.Equal(t, &InFlightConflict{Key: "a", TxID: "first"}, conflict)
++	conflict, err = w.Admit("ch", "third", simulated(t, []string{"b"}, []string{"b"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++}
+diff --git a/internal/peer/node/start.go b/internal/peer/node/start.go
+index 688b27d..5406c35 100644
+--- a/internal/peer/node/start.go
++++ b/internal/peer/node/start.go
+@@ -760,6 +760,12 @@ func serve(args []string) error {
+ 		Support:                endorserSupport,
+ 		Metrics:                endorser.NewMetrics(metricsProvider),
+ 	}
++	if ttl := viper.GetDuration("peer.inFlightWriteTTL"); ttl > 0 {
++		serverEndorser.InFlightWrites = endorser.NewInFlightWrites(ttl, func(channelID, txID string) bool {
++			_, err := endorserSupport.GetTransactionByID(channelID, txID)
++			return err == nil
++		})
++	}
+ 
+ 	// deploy system chaincodes
+ 	for _, cc := range []scc.SelfDescribingSysCC{lsccInst, csccInst, qsccInst, lifecycleSCC} {
+diff --git a/orderer/common/blockcutter/blockcutter.go b/orderer/common/blockcutter/blockcutter.go
+index c4e06d1..55986d2 100644
+--- a/orderer/common/blockcutter/blockcutter.go
++++ b/orderer/common/blockcutter/blockcutter.go
+@@ -39,6 +39,9 @@ type receiver struct {
+ 	PendingBatchStartTime time.Time
+ 	ChannelID             string
+ 	Metrics               *Metrics
++	readersByKey          map[stateKey][]int
++	writersByKey          map[stateKey][]int
++	rejections            []*cb.Envelope
+ }
+ 
+ // NewReceiverImpl creates a Receiver implementation based on the given configtxorderer manager
+@@ -47,6 +50,8 @@ func NewReceiverImpl(channelID string, sharedConfigFetcher OrdererConfigFetcher,
+ 		sharedConfigFetcher: sharedConfigFetcher,
+ 		Metrics:             metrics,
+ 		ChannelID:           channelID,
++		readersByKey:        map[stateKey][]int{},
++		writersByKey:        map[stateKey][]int{},
+ 	}
+ }
+ 
+@@ -114,6 +119,25 @@ func (r *receiver) Ordered(msg *cb.Envelope) (messageBatches [][]*cb.Envelope, p
+ 	}
+ 
+ 	logger.Debugf("Enqueuing message into batch")
++
++	reads, writes, err := decodeReadWriteSet(msg)
++	if err != nil {
++		logger.Debugf("Ordering message without conflict detection: %s", err)
++	} else {
++		if r.repeatsPendingUpdate(reads, writes) {
++			logger.Debugf("Rejecting transaction that updates a key already updated in this batch")
++			r.reject(msg)
++			return messageBatches, true
++		}
++		position := len(r.pendingBatch)
++		for key := range reads {
++			r.readersByKey[key] = append(r.readersByKey[key], position)
++		}
++		for key := range writes {
++			r.writersByKey[key] = append(r.writersByKey[key], position)
++		}
++	}
++
+ 	r.pendingBatch = append(r.pendingBatch, msg)
+ 	r.pendingBatchSizeBytes += messageSizeBytes
+ 	pending = true
+@@ -135,8 +159,19 @@ func (r *receiver) Cut() []*cb.Envelope {
+ 	}
+ 	r.PendingBatchStartTime = time.Time{}
+ 	batch := r.pendingBatch
++	if len(batch) > 1 {
++		ordered, victims := r.readersBeforeWriters(batch)
++		for _, victim := range victims {
++			r.reject(victim)
++		}
++		batch = ordered
++	}
++	batch = append(batch, r.rejections...)
++	r.rejections = nil
+ 	r.pendingBatch = nil
+ 	r.pendingBatchSizeBytes = 0
++	r.readersByKey = map[stateKey][]int{}
++	r.writersByKey = map[stateKey][]int{}
+ 	return batch
+ }
+ 
+diff --git a/orderer/common/blockcutter/conflicts.go b/orderer/common/blockcutter/conflicts.go
+new file mode 100644
+index 0000000..5cca5af
+--- /dev/null
++++ b/orderer/common/blockcutter/conflicts.go
+@@ -0,0 +1,133 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package blockcutter
++
++import (
++	cb "github.com/hyperledger/fabric-protos-go/common"
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/protoutil"
++)
++
++type stateKey struct {
++	namespace string
++	key       string
++}
++
++func decodeReadWriteSet(msg *cb.Envelope) (reads, writes map[stateKey]bool, err error) {
++	action, err := protoutil.GetActionFromEnvelopeMsg(msg)
++	if err != nil {
++		return nil, nil, err
++	}
++	txRWSet := &rwsetutil.TxRwSet{}
++	if err := txRWSet.FromProtoBytes(action.Results); err != nil {
++		return nil, nil, err
++	}
++	reads = map[stateKey]bool{}
++	writes = map[stateKey]bool{}
++	for _, ns := range txRWSet.NsRwSets {
++		for _, read := range ns.KvRwSet.Reads {
++			reads[stateKey{ns.NameSpace, read.GetKey()}] = true
++		}
++		for _, write := range ns.KvRwSet.Writes {
++			writes[stateKey{ns.NameSpace, write.GetKey()}] = true
++		}
++	}
++	return reads, writes, nil
++}
++
++func (r *receiver) repeatsPendingUpdate(reads, writes map[stateKey]bool) bool {
++	for key := range writes {
++		if reads[key] && intersects(r.readersByKey[key], r.writersByKey[key]) {
++			return true
++		}
++	}
++	return false
++}
++
++func intersects(a, b []int) bool {
++	for _, x := range a {
++		for _, y := range b {
++			if x == y {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (r *receiver) readersBeforeWriters(batch []*cb.Envelope) (ordered, victims []*cb.Envelope) {
++	writersAfter := make([]map[int]bool, len(batch))
++	readersBefore := make([]map[int]bool, len(batch))
++	remaining := map[int]bool{}
++	for i := range batch {
++		writersAfter[i] = map[int]bool{}
++		readersBefore[i] = map[int]bool{}
++		remaining[i] = true
++	}
++	for key, writers := range r.writersByKey {
++		for _, reader := range r.readersByKey[key] {
++			for _, writer := range writers {
++				if reader != writer {
++					writersAfter[reader][writer] = true
++					readersBefore[writer][reader] = true
++				}
++			}
++		}
++	}
++
++	remove := func(i int) {
++		delete(remaining, i)
++		for writer := range writersAfter[i] {
++			delete(readersBefore[writer], i)
++		}
++		for reader := range readersBefore[i] {
++			delete(writersAfter[reader], i)
++		}
++	}
++
++	for len(remaining) > 0 {
++		progressed := false
++		mostConflicted, mostConflicts := -1, -1
++		for i := range batch {
++			if !remaining[i] {
++				continue
++			}
++			if len(readersBefore[i]) == 0 {
++				ordered = append(ordered, batch[i])
++				remove(i)
++				progressed = true
++				continue
++			}
++			if conflicts := len(readersBefore[i]) * len(writersAfter[i]); conflicts > mostConflicts {
++				mostConflicted, mostConflicts = i, conflicts
++			}
++		}
++		if !progressed {
++			logger.Debugf("Rejecting transaction at position %d to break a conflict cycle", mostConflicted)
++			victims = append(victims, batch[mostConflicted])
++			remove(mostConflicted)
++		}
++	}
++	return ordered, victims
++}
++
++func (r *receiver) reject(msg *cb.Envelope) {
++	rejection := rejectionOf(msg)
++	r.rejections = append(r.rejections, rejection)
++	r.pendingBatchSizeBytes += messageSizeBytes(rejection)
++}
++
++func rejectionOf(msg *cb.Envelope) *cb.Envelope {
++	header := &cb.Header{}
++	if payload, err := protoutil.UnmarshalPayload(msg.Payload); err == nil {
++		header.ChannelHeader = payload.GetHeader().GetChannelHeader()
++	}
++	return &cb.Envelope{
++		Payload:   protoutil.MarshalOrPanic(&cb.Payload{Header: header}),
++		Signature: msg.Signature,
++	}
++}
+diff --git a/orderer/common/blockcutter/conflicts_test.go b/orderer/common/blockcutter/conflicts_test.go
+new file mode 100644
+index 0000000..86e4106
+--- /dev/null
++++ b/orderer/common/blockcutter/conflicts_test.go
+@@ -0,0 +1,102 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package blockcutter_test
++
++import (
++	"testing"
++
++	cb "github.com/hyperledger/fabric-protos-go/common"
++	ab "github.com/hyperledger/fabric-protos-go/orderer"
++	pb "github.com/hyperledger/fabric-protos-go/peer"
++	"github.com/hyperledger/fabric/bccsp/sw"
++	"github.com/hyperledger/fabric/common/metrics/disabled"
++	"github.com/hyperledger/fabric/core/common/validation"
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/orderer/common/blockcutter"
++	"github.com/hyperledger/fabric/orderer/common/blockcutter/mock"
++	"github.com/hyperledger/fabric/protoutil"
++	"github.com/stretchr/testify/require"
++)
++
++type transaction struct {
++	id            string
++	reads, writes []string
++}
++
++func (x transaction) envelope(t *testing.T) *cb.Envelope {
++	builder := rwsetutil.NewRWSetBuilder()
++	for _, key := range x.reads {
++		builder.AddToReadSet("cc", key, nil)
++	}
++	for _, key := range x.writes {
++		builder.AddToWriteSet("cc", key, []byte(x.id))
++	}
++	results, err := builder.GetTxSimulationResults()
++	require.NoError(t, err)
++	rwset, err := results.GetPubSimulationBytes()
++	require.NoError(t, err)
++	action := protoutil.MarshalOrPanic(&pb.ChaincodeAction{Results: rwset})
++	response := protoutil.MarshalOrPanic(&pb.ProposalResponsePayload{Extension: action})
++	actionPayload := protoutil.MarshalOrPanic(&pb.ChaincodeActionPayload{Action: &pb.ChaincodeEndorsedAction{ProposalResponsePayload: response}})
++	data := protoutil.MarshalOrPanic(&pb.Transaction{Actions: []*pb.TransactionAction{{Payload: actionPayload}}})
++	header := protoutil.MarshalOrPanic(&cb.ChannelHeader{Type: int32(cb.HeaderType_ENDORSER_TRANSACTION), TxId: x.id})
++	return &cb.Envelope{Payload: protoutil.MarshalOrPanic(&cb.Payload{Header: &cb.Header{ChannelHeader: header}, Data: data}), Signature: []byte("signature")}
++}
++
++func split(t *testing.T, block []*cb.Envelope) (shipped, rejected []string) {
++	csp, err := sw.NewDefaultSecurityLevelWithKeystore(sw.NewDummyKeyStore())
++	require.NoError(t, err)
++	data := &cb.BlockData{}
++	for _, envelope := range block {
++		data.Data = append(data.Data, protoutil.MarshalOrPanic(envelope))
++	}
++	require.NoError(t, protoutil.VerifyTransactionsAreWellFormed(&cb.Block{Data: data}))
++	for _, envelope := range block {
++		header, err := protoutil.ChannelHeader(envelope)
++		require.NoError(t, err)
++		payload, err := protoutil.UnmarshalPayload(envelope.Payload)
++		require.NoError(t, err)
++		if payload.Data != nil {
++			shipped = append(shipped, header.TxId)
++			continue
++		}
++		rejected = append(rejected, header.TxId)
++		_, code := validation.ValidateTransaction(envelope, csp)
++		require.Equal(t, pb.TxValidationCode_BAD_COMMON_HEADER, code)
++	}
++	return shipped, rejected
++}
++
++func TestConflictOrdering(t *testing.T) {
++	a, b, k := []string{"a"}, []string{"b"}, []string{"k"}
++	for name, c := range map[string]struct {
++		transactions      []transaction
++		shipped, rejected []string
++	}{
++		"reader moves before writer":    {[]transaction{{"W", nil, k}, {"R", k, a}}, []string{"R", "W"}, nil},
++		"second update is rejected":     {[]transaction{{"U1", k, k}, {"U2", k, k}}, []string{"U1"}, []string{"U2"}},
++		"blind writes both survive":     {[]transaction{{"B1", nil, k}, {"B2", nil, k}}, []string{"B1", "B2"}, nil},
++		"cycle rejects one transaction": {[]transaction{{"X", a, b}, {"Y", b, a}}, []string{"Y"}, []string{"X"}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			config := &mock.OrdererConfig{}
++			config.BatchSizeReturns(&ab.BatchSize{MaxMessageCount: 10, PreferredMaxBytes: 1 << 20})
++			fetcher := &mock.OrdererConfigFetcher{}
++			fetcher.OrdererConfigReturns(config, true)
++			cutter := blockcutter.NewReceiverImpl("ch", fetcher, blockcutter.NewMetrics(&disabled.Provider{}))
++			for block := 0; block < 2; block++ {
++				for _, x := range c.transactions {
++					_, pending := cutter.Ordered(x.envelope(t))
++					require.True(t, pending)
++				}
++				shipped, rejected := split(t, cutter.Cut())
++				require.Equal(t, c.shipped, shipped)
++				require.Equal(t, c.rejected, rejected)
++			}
++		})
++	}
++}

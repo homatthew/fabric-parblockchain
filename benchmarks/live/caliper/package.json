@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "dependencies": {
+    "@hyperledger/caliper-cli": "^0.7.1",
+    "@hyperledger/fabric-gateway": "^1.7.0",
+    "@grpc/grpc-js": "^1.10.3"
+  }
+}
