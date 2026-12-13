@@ -1,0 +1,980 @@
+diff --git a/core/endorser/endorser.go b/core/endorser/endorser.go
+index 72cbb93..718d4df 100644
+--- a/core/endorser/endorser.go
++++ b/core/endorser/endorser.go
+@@ -9,6 +9,7 @@ package endorser
+ import (
+ 	"context"
+ 	"fmt"
++	"net/http"
+ 	"strconv"
+ 	"time"
+ 
+@@ -101,6 +102,7 @@ type Endorser struct {
+ 	Support                Support
+ 	PvtRWSetAssembler      PvtRWSetAssembler
+ 	Metrics                *Metrics
++	InFlightWrites         *InFlightWrites
+ }
+ 
+ // call specified chaincode (system or user)
+@@ -366,6 +368,12 @@ func (e *Endorser) ProcessProposal(ctx context.Context, signedProp *pb.SignedPro
+ 	return pResp, nil
+ }
+ 
++func (e *Endorser) HoldSubmittedWrites(channelID, txID string, simulationResult []byte) {
++	if e.InFlightWrites != nil {
++		e.InFlightWrites.HoldSubmitted(channelID, txID, simulationResult)
++	}
++}
++
+ func (e *Endorser) ProcessProposalSuccessfullyOrError(up *UnpackedProposal) (*pb.ProposalResponse, error) {
+ 	txParams := &ccprovider.TransactionParams{
+ 		ChannelID:  up.ChannelHeader.ChannelId,
+@@ -411,6 +419,16 @@ func (e *Endorser) ProcessProposalSuccessfullyOrError(up *UnpackedProposal) (*pb
+ 		return nil, errors.WithMessage(err, "error in simulation")
+ 	}
+ 
++	if e.InFlightWrites != nil && res.Status < shim.ERRORTHRESHOLD && !e.Support.IsSysCC(up.ChaincodeName) {
++		conflict, err := e.InFlightWrites.Admit(up.ChannelID(), up.TxID(), up.SignatureHeader.Creator, simulationResult)
++		if err != nil {
++			return nil, err
++		}
++		if conflict != nil {
++			return &pb.ProposalResponse{Response: &pb.Response{Status: http.StatusConflict, Message: conflict.String()}}, nil
++		}
++	}
++
+ 	cceventBytes, err := CreateCCEventBytes(ccevent)
+ 	if err != nil {
+ 		return nil, errors.Wrap(err, "failed to marshal chaincode event")
+diff --git a/core/endorser/inflight.go b/core/endorser/inflight.go
+new file mode 100644
+index 0000000..158436d
+--- /dev/null
++++ b/core/endorser/inflight.go
+@@ -0,0 +1,240 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package endorser
++
++import (
++	"crypto/sha256"
++	"encoding/pem"
++	"fmt"
++	"sync"
++	"time"
++
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/protoutil"
++)
++
++type inFlightKey struct {
++	channelID string
++	namespace string
++	key       string
++}
++
++type inFlightWrite struct {
++	inFlightKey
++	txID    string
++	expires time.Time
++}
++
++type endorsedTx struct {
++	channelID string
++	txID      string
++}
++
++type endorsedWrites struct {
++	endorsedTx
++	client    string
++	submitted bool
++	results   [sha256.Size]byte
++	writes    []inFlightKey
++	expires   time.Time
++}
++
++type clientActivity struct {
++	submitted   int
++	unsubmitted int
++}
++
++type InFlightConflict struct {
++	Key  string
++	TxID string
++}
++
++func (c *InFlightConflict) String() string {
++	return fmt.Sprintf("key %q has an uncommitted write from transaction %s", c.Key, c.TxID)
++}
++
++const (
++	unsubmittedTTL       = 100 * time.Millisecond
++	unsubmittedAllowance = 10
++)
++
++type InFlightWrites struct {
++	ttl            time.Duration
++	unsubmittedTTL time.Duration
++	committed      func(channelID, txID string) bool
++	now            func() time.Time
++
++	mutex             sync.Mutex
++	writers           map[inFlightKey]inFlightWrite
++	byExpiry          []inFlightWrite
++	provisionalExpiry []inFlightWrite
++	endorsed          map[endorsedTx]*endorsedWrites
++	endorsedExpiry    []*endorsedWrites
++	clients           map[string]*clientActivity
++}
++
++func NewInFlightWrites(ttl time.Duration, committed func(channelID, txID string) bool) *InFlightWrites {
++	provisional := unsubmittedTTL
++	if ttl < provisional {
++		provisional = ttl
++	}
++	return &InFlightWrites{
++		ttl:            ttl,
++		unsubmittedTTL: provisional,
++		committed:      committed,
++		now:            time.Now,
++		writers:        map[inFlightKey]inFlightWrite{},
++		endorsed:       map[endorsedTx]*endorsedWrites{},
++		clients:        map[string]*clientActivity{},
++	}
++}
++
++func (w *InFlightWrites) HoldSubmitted(channelID, txID string, simulationResult []byte) {
++	results := sha256.Sum256(simulationResult)
++	w.mutex.Lock()
++	defer w.mutex.Unlock()
++	now := w.now()
++	w.expire(now)
++	tx := endorsedTx{channelID, txID}
++	endorsed, found := w.endorsed[tx]
++	if !found || endorsed.submitted || endorsed.results != results {
++		return
++	}
++	endorsed.submitted = true
++	client := w.clients[endorsed.client]
++	client.submitted++
++	client.unsubmitted--
++	w.record(txID, endorsed.writes, now.Add(w.ttl), &w.byExpiry)
++}
++
++func (w *InFlightWrites) Admit(channelID, txID string, creator, simulationResult []byte) (*InFlightConflict, error) {
++	reads, writes, err := decodeKeys(channelID, simulationResult)
++	if err != nil {
++		return nil, err
++	}
++	if len(writes) == 0 {
++		return nil, nil
++	}
++
++	w.mutex.Lock()
++	defer w.mutex.Unlock()
++	now := w.now()
++	w.expire(now)
++	if conflict := w.findConflict(channelID, txID, reads); conflict != nil {
++		return conflict, nil
++	}
++	tx := endorsedTx{channelID, txID}
++	if _, found := w.endorsed[tx]; found {
++		return nil, nil
++	}
++	clientID := clientIdentity(creator)
++	client, found := w.clients[clientID]
++	if !found {
++		client = &clientActivity{}
++		w.clients[clientID] = client
++	}
++	if client.unsubmitted < client.submitted+unsubmittedAllowance {
++		w.record(txID, writes, now.Add(w.unsubmittedTTL), &w.provisionalExpiry)
++	}
++	client.unsubmitted++
++	endorsed := &endorsedWrites{
++		endorsedTx: tx,
++		client:     clientID,
++		results:    sha256.Sum256(simulationResult),
++		writes:     writes,
++		expires:    now.Add(w.ttl),
++	}
++	w.endorsed[tx] = endorsed
++	w.endorsedExpiry = append(w.endorsedExpiry, endorsed)
++	return nil, nil
++}
++
++func clientIdentity(creator []byte) string {
++	identity, err := protoutil.UnmarshalSerializedIdentity(creator)
++	if err != nil {
++		return string(creator)
++	}
++	certificate, _ := pem.Decode(identity.IdBytes)
++	if certificate == nil {
++		return string(creator)
++	}
++	return identity.Mspid + "/" + string(certificate.Bytes)
++}
++
++func decodeKeys(channelID string, simulationResult []byte) (reads, writes []inFlightKey, err error) {
++	rwset := &rwsetutil.TxRwSet{}
++	if err := rwset.FromProtoBytes(simulationResult); err != nil {
++		return nil, nil, err
++	}
++	for _, ns := range rwset.NsRwSets {
++		for _, read := range ns.KvRwSet.Reads {
++			reads = append(reads, inFlightKey{channelID, ns.NameSpace, read.Key})
++		}
++		for _, write := range ns.KvRwSet.Writes {
++			writes = append(writes, inFlightKey{channelID, ns.NameSpace, write.Key})
++		}
++	}
++	return reads, writes, nil
++}
++
++func (w *InFlightWrites) findConflict(channelID, txID string, reads []inFlightKey) *InFlightConflict {
++	for _, key := range reads {
++		writer, found := w.writers[key]
++		if !found || writer.txID == txID {
++			continue
++		}
++		if w.committed(channelID, writer.txID) {
++			delete(w.writers, key)
++			continue
++		}
++		return &InFlightConflict{Key: key.key, TxID: writer.txID}
++	}
++	return nil
++}
++
++func (w *InFlightWrites) record(txID string, writes []inFlightKey, expires time.Time, queue *[]inFlightWrite) {
++	for _, key := range writes {
++		write := inFlightWrite{inFlightKey: key, txID: txID, expires: expires}
++		w.writers[key] = write
++		*queue = append(*queue, write)
++	}
++}
++
++func (w *InFlightWrites) expire(now time.Time) {
++	w.expireQueue(now, &w.provisionalExpiry)
++	w.expireQueue(now, &w.byExpiry)
++	for len(w.endorsedExpiry) > 0 && !now.Before(w.endorsedExpiry[0].expires) {
++		oldest := w.endorsedExpiry[0]
++		delete(w.endorsed, oldest.endorsedTx)
++		client := w.clients[oldest.client]
++		if oldest.submitted {
++			client.submitted--
++		} else {
++			client.unsubmitted--
++		}
++		if *client == (clientActivity{}) {
++			delete(w.clients, oldest.client)
++		}
++		w.endorsedExpiry = w.endorsedExpiry[1:]
++	}
++}
++
++func (w *InFlightWrites) expireQueue(now time.Time, queue *[]inFlightWrite) {
++	q := *queue
++	for len(q) > 0 && !now.Before(q[0].expires) {
++		oldest := q[0]
++		if w.writers[oldest.inFlightKey] == oldest {
++			delete(w.writers, oldest.inFlightKey)
++		}
++		q = q[1:]
++	}
++	if len(q) == 0 {
++		*queue = nil
++	} else {
++		*queue = q
++	}
++}
+diff --git a/core/endorser/inflight_test.go b/core/endorser/inflight_test.go
+new file mode 100644
+index 0000000..bfb7a8a
+--- /dev/null
++++ b/core/endorser/inflight_test.go
+@@ -0,0 +1,175 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package endorser
++
++import (
++	"encoding/pem"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/hyperledger/fabric-protos-go/msp"
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/protoutil"
++	"github.com/stretchr/testify/require"
++)
++
++func simulated(t *testing.T, reads, writes []string) []byte {
++	builder := rwsetutil.NewRWSetBuilder()
++	for _, key := range reads {
++		builder.AddToReadSet("cc", key, nil)
++	}
++	for _, key := range writes {
++		builder.AddToWriteSet("cc", key, []byte("value"))
++	}
++	results, err := builder.GetTxSimulationResults()
++	require.NoError(t, err)
++	bytes, err := results.GetPubSimulationBytes()
++	require.NoError(t, err)
++	return bytes
++}
++
++func TestInFlightWrites(t *testing.T) {
++	key := []string{"k"}
++	committed := map[string]bool{}
++	now := time.Unix(0, 0)
++	w := NewInFlightWrites(time.Second, func(_, txID string) bool { return committed[txID] })
++	w.now = func() time.Time { return now }
++	admitted := func(channelID, txID string, reads, writes []string) bool {
++		conflict, err := w.Admit(channelID, txID, []byte("client"), simulated(t, reads, writes))
++		require.NoError(t, err)
++		return conflict == nil
++	}
++
++	require.True(t, admitted("ch", "first", key, key))
++	require.False(t, admitted("ch", "second", key, key))
++	require.True(t, admitted("ch", "first", key, key), "endorsing the same transaction again")
++	require.True(t, admitted("other", "elsewhere", key, key), "same key on another channel")
++	require.True(t, admitted("ch", "query", key, nil), "read-only transaction")
++
++	committed["first"] = true
++	require.True(t, admitted("ch", "third", key, key), "after the writer commits")
++	require.False(t, admitted("ch", "fourth", key, key))
++
++	now = now.Add(time.Second)
++	require.True(t, admitted("ch", "fifth", key, key), "after the writer expires")
++}
++
++func TestRejectedProposalReservesNothing(t *testing.T) {
++	w := NewInFlightWrites(time.Minute, func(_, _ string) bool { return false })
++	_, err := w.Admit("ch", "first", []byte("client"), simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	conflict, err := w.Admit("ch", "second", []byte("client"), simulated(t, []string{"a"}, []string{"a", "b"}))
++	require.NoError(t, err)
++	require.Equal(t, &InFlightConflict{Key: "a", TxID: "first"}, conflict)
++	conflict, err = w.Admit("ch", "third", []byte("client"), simulated(t, []string{"b"}, []string{"b"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++}
++
++func TestProvisionalExpiryAndHoldOnSubmit(t *testing.T) {
++	now := time.Unix(0, 0)
++	w := NewInFlightWrites(5*time.Second, func(_, _ string) bool { return false })
++	w.now = func() time.Time { return now }
++
++	conflict, err := w.Admit("ch", "rogue", []byte("client"), simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++
++	conflict, err = w.Admit("ch", "honest1", []byte("client"), simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Equal(t, &InFlightConflict{Key: "a", TxID: "rogue"}, conflict)
++
++	now = now.Add(unsubmittedTTL)
++	conflict, err = w.Admit("ch", "honest2", []byte("client"), simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++
++	w.HoldSubmitted("ch", "honest2", simulated(t, []string{"a"}, []string{"a"}))
++
++	now = now.Add(unsubmittedTTL)
++	conflict, err = w.Admit("ch", "honest3", []byte("client"), simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Equal(t, &InFlightConflict{Key: "a", TxID: "honest2"}, conflict)
++
++	now = now.Add(5 * time.Second)
++	conflict, err = w.Admit("ch", "honest4", []byte("client"), simulated(t, []string{"a"}, []string{"a"}))
++	require.NoError(t, err)
++	require.Nil(t, conflict)
++}
++
++func TestHoldSubmittedRequiresThisPeersEndorsement(t *testing.T) {
++	hot, own := []string{"hot"}, []string{"own"}
++	now := time.Unix(0, 0)
++	w := NewInFlightWrites(5*time.Second, func(_, _ string) bool { return false })
++	w.now = func() time.Time { return now }
++	blocked := func(txID string, key []string) bool {
++		conflict, err := w.Admit("ch", txID, []byte("client"), simulated(t, key, key))
++		require.NoError(t, err)
++		return conflict != nil
++	}
++
++	w.HoldSubmitted("ch", "never-endorsed", simulated(t, hot, hot))
++	require.False(t, blocked("honest1", hot))
++
++	require.False(t, blocked("altered", own))
++	now = now.Add(unsubmittedTTL)
++	w.HoldSubmitted("ch", "altered", simulated(t, hot, hot))
++	require.False(t, blocked("honest2", hot))
++
++	w.HoldSubmitted("ch", "altered", simulated(t, own, own))
++	require.True(t, blocked("honest3", own))
++
++	now = now.Add(5 * time.Second)
++	w.HoldSubmitted("ch", "altered", simulated(t, own, own))
++	require.False(t, blocked("honest4", own), "a late submission does not hold")
++	require.Len(t, w.endorsed, 1)
++	require.Len(t, w.endorsedExpiry, 1)
++}
++
++func TestClientsThatDoNotSubmitStopHolding(t *testing.T) {
++	now := time.Unix(0, 0)
++	w := NewInFlightWrites(5*time.Second, func(_, _ string) bool { return false })
++	w.now = func() time.Time { return now }
++	key := func(i int) []byte {
++		name := []string{fmt.Sprintf("key%d", i)}
++		return simulated(t, name, name)
++	}
++	endorse := func(client string, i int) (holds bool) {
++		txID := fmt.Sprintf("%s-%d", client, i)
++		conflict, err := w.Admit("ch", txID, []byte(client), key(i))
++		require.NoError(t, err)
++		require.Nil(t, conflict)
++		conflict, err = w.Admit("ch", "probe", []byte("prober"), key(i))
++		require.NoError(t, err)
++		return conflict != nil
++	}
++
++	for i := 0; i < unsubmittedAllowance; i++ {
++		require.True(t, endorse("rogue", i))
++	}
++	require.False(t, endorse("rogue", 100))
++	require.True(t, endorse("honest", 101), "another client is unaffected")
++
++	w.HoldSubmitted("ch", "rogue-0", key(0))
++	w.HoldSubmitted("ch", "rogue-0", key(0))
++	require.True(t, endorse("rogue", 102), "submitting restores the hold")
++	require.False(t, endorse("rogue", 103), "one submission counts once")
++
++	now = now.Add(5 * time.Second)
++	require.True(t, endorse("rogue", 104), "old requests are forgotten")
++	require.Len(t, w.clients, 1)
++}
++
++func TestClientIdentityIgnoresCertificateFormatting(t *testing.T) {
++	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("certificate")})
++	identity := func(mspID string, idBytes []byte) string {
++		return clientIdentity(protoutil.MarshalOrPanic(&msp.SerializedIdentity{Mspid: mspID, IdBytes: idBytes}))
++	}
++	require.Equal(t, identity("Org1MSP", certificate), identity("Org1MSP", append([]byte("\n\n"), certificate...)))
++	require.NotEqual(t, identity("Org1MSP", certificate), identity("Org2MSP", certificate))
++}
+diff --git a/internal/peer/node/start.go b/internal/peer/node/start.go
+index 688b27d..5406c35 100644
+--- a/internal/peer/node/start.go
++++ b/internal/peer/node/start.go
+@@ -760,6 +760,12 @@ func serve(args []string) error {
+ 		Support:                endorserSupport,
+ 		Metrics:                endorser.NewMetrics(metricsProvider),
+ 	}
++	if ttl := viper.GetDuration("peer.inFlightWriteTTL"); ttl > 0 {
++		serverEndorser.InFlightWrites = endorser.NewInFlightWrites(ttl, func(channelID, txID string) bool {
++			_, err := endorserSupport.GetTransactionByID(channelID, txID)
++			return err == nil
++		})
++	}
+ 
+ 	// deploy system chaincodes
+ 	for _, cc := range []scc.SelfDescribingSysCC{lsccInst, csccInst, qsccInst, lifecycleSCC} {
+diff --git a/internal/pkg/gateway/gateway.go b/internal/pkg/gateway/gateway.go
+index 60b30b9..51a141c 100644
+--- a/internal/pkg/gateway/gateway.go
++++ b/internal/pkg/gateway/gateway.go
+@@ -8,6 +8,7 @@ package gateway
+ import (
+ 	"context"
+ 
++	"github.com/hyperledger/fabric-protos-go/common"
+ 	peerproto "github.com/hyperledger/fabric-protos-go/peer"
+ 	"github.com/hyperledger/fabric/common/flogging"
+ 	"github.com/hyperledger/fabric/core/peer"
+@@ -18,6 +19,7 @@ import (
+ 	"github.com/hyperledger/fabric/internal/pkg/gateway/config"
+ 	"github.com/hyperledger/fabric/internal/pkg/gateway/ledger"
+ 	"github.com/hyperledger/fabric/internal/pkg/peer/orderers"
++	"github.com/hyperledger/fabric/protoutil"
+ 	"google.golang.org/grpc"
+ )
+ 
+@@ -33,6 +35,10 @@ type Server struct {
+ 	ledgerProvider ledger.Provider
+ }
+ 
++type submittedWritesHolder interface {
++	HoldSubmittedWrites(channelID, txID string, simulationResult []byte)
++}
++
+ type EndorserServerAdapter struct {
+ 	Server peerproto.EndorserServer
+ }
+@@ -41,6 +47,34 @@ func (e *EndorserServerAdapter) ProcessProposal(ctx context.Context, req *peerpr
+ 	return e.Server.ProcessProposal(ctx, req)
+ }
+ 
++func (e *EndorserServerAdapter) HoldSubmittedWrites(channelID, txID string, simulationResult []byte) {
++	if holder, ok := e.Server.(submittedWritesHolder); ok {
++		holder.HoldSubmittedWrites(channelID, txID, simulationResult)
++	}
++}
++
++func (gs *Server) holdSubmittedWrites(txn *common.Envelope) {
++	if gs.registry == nil || gs.registry.localEndorser == nil {
++		return
++	}
++	holder, ok := gs.registry.localEndorser.client.(submittedWritesHolder)
++	if !ok {
++		return
++	}
++	header, err := protoutil.ChannelHeader(txn)
++	if err != nil {
++		return
++	}
++	action, err := protoutil.GetActionFromEnvelopeMsg(txn)
++	if err != nil || action == nil || len(action.Results) == 0 {
++		return
++	}
++	if gs.registry.systemChaincodes.IsSysCC(action.GetChaincodeId().GetName()) {
++		return
++	}
++	holder.HoldSubmittedWrites(header.ChannelId, header.TxId, action.Results)
++}
++
+ type CommitFinder interface {
+ 	TransactionStatus(ctx context.Context, channelName string, transactionID string) (*commit.Status, error)
+ }
+diff --git a/internal/pkg/gateway/submit.go b/internal/pkg/gateway/submit.go
+index bf63a06..dc04ee3 100644
+--- a/internal/pkg/gateway/submit.go
++++ b/internal/pkg/gateway/submit.go
+@@ -79,6 +79,7 @@ func (gs *Server) Submit(ctx context.Context, request *gp.SubmitRequest) (*gp.Su
+ 
+ 		status := response.GetStatus()
+ 		if status == common.Status_SUCCESS {
++			gs.holdSubmittedWrites(txn)
+ 			return &gp.SubmitResponse{}, nil
+ 		}
+ 
+diff --git a/internal/pkg/gateway/submit_inflight_test.go b/internal/pkg/gateway/submit_inflight_test.go
+new file mode 100644
+index 0000000..5faa1b6
+--- /dev/null
++++ b/internal/pkg/gateway/submit_inflight_test.go
+@@ -0,0 +1,111 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package gateway
++
++import (
++	"sync"
++	"testing"
++
++	"github.com/hyperledger/fabric-protos-go/common"
++	gp "github.com/hyperledger/fabric-protos-go/gateway"
++	"github.com/hyperledger/fabric-protos-go/peer"
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/protoutil"
++	"github.com/stretchr/testify/require"
++)
++
++type recordingHolder struct {
++	peer.EndorserClient
++	mu   sync.Mutex
++	held []string
++}
++
++func (r *recordingHolder) HoldSubmittedWrites(channelID, txID string, simulationResult []byte) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.held = append(r.held, channelID+":"+txID)
++}
++
++func TestGatewaySubmitHoldsWritesOnlyOnSuccess(t *testing.T) {
++	makeEnvelope := func(ccName, txID string) *common.Envelope {
++		builder := rwsetutil.NewRWSetBuilder()
++		builder.AddToReadSet(ccName, "k", nil)
++		builder.AddToWriteSet(ccName, "k", []byte("v"))
++		simRes, err := builder.GetTxSimulationResults()
++		require.NoError(t, err)
++		rwsetBytes, err := simRes.GetPubSimulationBytes()
++		require.NoError(t, err)
++		action := protoutil.MarshalOrPanic(&peer.ChaincodeAction{
++			Results:     rwsetBytes,
++			ChaincodeId: &peer.ChaincodeID{Name: ccName},
++		})
++		prp := protoutil.MarshalOrPanic(&peer.ProposalResponsePayload{Extension: action})
++		capBytes := protoutil.MarshalOrPanic(&peer.ChaincodeActionPayload{
++			Action: &peer.ChaincodeEndorsedAction{ProposalResponsePayload: prp},
++		})
++		txBytes := protoutil.MarshalOrPanic(&peer.Transaction{
++			Actions: []*peer.TransactionAction{{Payload: capBytes}},
++		})
++		chdr := protoutil.MarshalOrPanic(&common.ChannelHeader{
++			Type:      int32(common.HeaderType_ENDORSER_TRANSACTION),
++			ChannelId: "mychannel",
++			TxId:      txID,
++		})
++		payload := protoutil.MarshalOrPanic(&common.Payload{
++			Header: &common.Header{ChannelHeader: chdr},
++			Data:   txBytes,
++		})
++		return &common.Envelope{Payload: payload, Signature: []byte("sig")}
++	}
++
++	t.Run("holds the signed transaction after orderer accepts", func(t *testing.T) {
++		rec := &recordingHolder{}
++		test := prepareTest(t, &testDef{
++			plan: endorsementPlan{
++				"g1": {{endorser: localhostMock, height: 3}},
++			},
++			postSetup: func(t *testing.T, def *preparedTest) {
++				rec.EndorserClient = def.server.registry.localEndorser.client
++				def.server.registry.localEndorser.client = rec
++			},
++		})
++		_, err := test.server.Submit(test.ctx, &gp.SubmitRequest{
++			ChannelId:           "mychannel",
++			TransactionId:       "tx-claimed-by-client",
++			PreparedTransaction: makeEnvelope("smallbank", "tx-ok"),
++		})
++		require.NoError(t, err)
++		rec.mu.Lock()
++		defer rec.mu.Unlock()
++		require.Equal(t, []string{"mychannel:tx-ok"}, rec.held)
++	})
++
++	t.Run("does not hold when orderer rejects", func(t *testing.T) {
++		rec := &recordingHolder{}
++		test := prepareTest(t, &testDef{
++			plan: endorsementPlan{
++				"g1": {{endorser: localhostMock, height: 3}},
++			},
++			endpointDefinition: &endpointDef{
++				ordererStatus: int32(common.Status_BAD_REQUEST),
++			},
++			postSetup: func(t *testing.T, def *preparedTest) {
++				rec.EndorserClient = def.server.registry.localEndorser.client
++				def.server.registry.localEndorser.client = rec
++			},
++		})
++		_, err := test.server.Submit(test.ctx, &gp.SubmitRequest{
++			ChannelId:           "mychannel",
++			TransactionId:       "tx-bad",
++			PreparedTransaction: makeEnvelope("smallbank", "tx-bad"),
++		})
++		require.Error(t, err)
++		rec.mu.Lock()
++		defer rec.mu.Unlock()
++		require.Empty(t, rec.held)
++	})
++}
+diff --git a/orderer/common/blockcutter/blockcutter.go b/orderer/common/blockcutter/blockcutter.go
+index c4e06d1..e14a18e 100644
+--- a/orderer/common/blockcutter/blockcutter.go
++++ b/orderer/common/blockcutter/blockcutter.go
+@@ -39,6 +39,8 @@ type receiver struct {
+ 	PendingBatchStartTime time.Time
+ 	ChannelID             string
+ 	Metrics               *Metrics
++	readersByKey          map[stateKey][]int
++	writersByKey          map[stateKey][]int
+ }
+ 
+ // NewReceiverImpl creates a Receiver implementation based on the given configtxorderer manager
+@@ -47,6 +49,8 @@ func NewReceiverImpl(channelID string, sharedConfigFetcher OrdererConfigFetcher,
+ 		sharedConfigFetcher: sharedConfigFetcher,
+ 		Metrics:             metrics,
+ 		ChannelID:           channelID,
++		readersByKey:        map[stateKey][]int{},
++		writersByKey:        map[stateKey][]int{},
+ 	}
+ }
+ 
+@@ -114,6 +118,20 @@ func (r *receiver) Ordered(msg *cb.Envelope) (messageBatches [][]*cb.Envelope, p
+ 	}
+ 
+ 	logger.Debugf("Enqueuing message into batch")
++
++	reads, writes, err := decodeReadWriteSet(msg)
++	if err != nil {
++		logger.Debugf("Ordering message without conflict detection: %s", err)
++	} else {
++		position := len(r.pendingBatch)
++		for key := range reads {
++			r.readersByKey[key] = append(r.readersByKey[key], position)
++		}
++		for key := range writes {
++			r.writersByKey[key] = append(r.writersByKey[key], position)
++		}
++	}
++
+ 	r.pendingBatch = append(r.pendingBatch, msg)
+ 	r.pendingBatchSizeBytes += messageSizeBytes
+ 	pending = true
+@@ -135,8 +153,13 @@ func (r *receiver) Cut() []*cb.Envelope {
+ 	}
+ 	r.PendingBatchStartTime = time.Time{}
+ 	batch := r.pendingBatch
++	if len(batch) > 1 {
++		batch = r.readersBeforeWriters(batch)
++	}
+ 	r.pendingBatch = nil
+ 	r.pendingBatchSizeBytes = 0
++	r.readersByKey = map[stateKey][]int{}
++	r.writersByKey = map[stateKey][]int{}
+ 	return batch
+ }
+ 
+diff --git a/orderer/common/blockcutter/conflicts.go b/orderer/common/blockcutter/conflicts.go
+new file mode 100644
+index 0000000..063d3db
+--- /dev/null
++++ b/orderer/common/blockcutter/conflicts.go
+@@ -0,0 +1,111 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package blockcutter
++
++import (
++	cb "github.com/hyperledger/fabric-protos-go/common"
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/protoutil"
++)
++
++const maxConflictPairs = 1_000_000
++
++type stateKey struct {
++	namespace string
++	key       string
++}
++
++func decodeReadWriteSet(msg *cb.Envelope) (reads, writes map[stateKey]bool, err error) {
++	action, err := protoutil.GetActionFromEnvelopeMsg(msg)
++	if err != nil {
++		return nil, nil, err
++	}
++	txRWSet := &rwsetutil.TxRwSet{}
++	if err := txRWSet.FromProtoBytes(action.Results); err != nil {
++		return nil, nil, err
++	}
++	reads = map[stateKey]bool{}
++	writes = map[stateKey]bool{}
++	for _, ns := range txRWSet.NsRwSets {
++		for _, read := range ns.KvRwSet.Reads {
++			reads[stateKey{ns.NameSpace, read.GetKey()}] = true
++		}
++		for _, write := range ns.KvRwSet.Writes {
++			writes[stateKey{ns.NameSpace, write.GetKey()}] = true
++		}
++	}
++	return reads, writes, nil
++}
++
++func (r *receiver) conflictPairs() int {
++	pairs := 0
++	for key, writers := range r.writersByKey {
++		pairs += len(writers) * len(r.readersByKey[key])
++	}
++	return pairs
++}
++
++func (r *receiver) readersBeforeWriters(batch []*cb.Envelope) []*cb.Envelope {
++	if pairs := r.conflictPairs(); pairs > maxConflictPairs {
++		logger.Warnf("Keeping arrival order for a batch with %d conflicting pairs", pairs)
++		return batch
++	}
++	var ordered, deferred []*cb.Envelope
++	writersAfter := make([]map[int]bool, len(batch))
++	readersBefore := make([]map[int]bool, len(batch))
++	remaining := map[int]bool{}
++	for i := range batch {
++		writersAfter[i] = map[int]bool{}
++		readersBefore[i] = map[int]bool{}
++		remaining[i] = true
++	}
++	for key, writers := range r.writersByKey {
++		for _, reader := range r.readersByKey[key] {
++			for _, writer := range writers {
++				if reader != writer {
++					writersAfter[reader][writer] = true
++					readersBefore[writer][reader] = true
++				}
++			}
++		}
++	}
++
++	remove := func(i int) {
++		delete(remaining, i)
++		for writer := range writersAfter[i] {
++			delete(readersBefore[writer], i)
++		}
++		for reader := range readersBefore[i] {
++			delete(writersAfter[reader], i)
++		}
++	}
++
++	for len(remaining) > 0 {
++		progressed := false
++		mostConflicted, mostConflicts := -1, -1
++		for i := range batch {
++			if !remaining[i] {
++				continue
++			}
++			if len(readersBefore[i]) == 0 {
++				ordered = append(ordered, batch[i])
++				remove(i)
++				progressed = true
++				continue
++			}
++			if conflicts := len(readersBefore[i]) * len(writersAfter[i]); conflicts >= mostConflicts {
++				mostConflicted, mostConflicts = i, conflicts
++			}
++		}
++		if !progressed {
++			logger.Debugf("Moving transaction at position %d to the end of the batch to break a conflict cycle", mostConflicted)
++			deferred = append(deferred, batch[mostConflicted])
++			remove(mostConflicted)
++		}
++	}
++	return append(ordered, deferred...)
++}
+diff --git a/orderer/common/blockcutter/conflicts_test.go b/orderer/common/blockcutter/conflicts_test.go
+new file mode 100644
+index 0000000..5015b61
+--- /dev/null
++++ b/orderer/common/blockcutter/conflicts_test.go
+@@ -0,0 +1,111 @@
++/*
++Copyright IBM Corp. All Rights Reserved.
++
++SPDX-License-Identifier: Apache-2.0
++*/
++
++package blockcutter_test
++
++import (
++	"fmt"
++	"testing"
++
++	cb "github.com/hyperledger/fabric-protos-go/common"
++	ab "github.com/hyperledger/fabric-protos-go/orderer"
++	pb "github.com/hyperledger/fabric-protos-go/peer"
++	"github.com/hyperledger/fabric/common/metrics/disabled"
++	"github.com/hyperledger/fabric/core/ledger/kvledger/txmgmt/rwsetutil"
++	"github.com/hyperledger/fabric/orderer/common/blockcutter"
++	"github.com/hyperledger/fabric/orderer/common/blockcutter/mock"
++	"github.com/hyperledger/fabric/protoutil"
++	"github.com/stretchr/testify/require"
++)
++
++type transaction struct {
++	id            string
++	reads, writes []string
++}
++
++func (x transaction) envelope(t *testing.T) *cb.Envelope {
++	builder := rwsetutil.NewRWSetBuilder()
++	for _, key := range x.reads {
++		builder.AddToReadSet("cc", key, nil)
++	}
++	for _, key := range x.writes {
++		builder.AddToWriteSet("cc", key, []byte(x.id))
++	}
++	results, err := builder.GetTxSimulationResults()
++	require.NoError(t, err)
++	rwset, err := results.GetPubSimulationBytes()
++	require.NoError(t, err)
++	action := protoutil.MarshalOrPanic(&pb.ChaincodeAction{Results: rwset})
++	response := protoutil.MarshalOrPanic(&pb.ProposalResponsePayload{Extension: action})
++	actionPayload := protoutil.MarshalOrPanic(&pb.ChaincodeActionPayload{Action: &pb.ChaincodeEndorsedAction{ProposalResponsePayload: response}})
++	data := protoutil.MarshalOrPanic(&pb.Transaction{Actions: []*pb.TransactionAction{{Payload: actionPayload}}})
++	header := protoutil.MarshalOrPanic(&cb.ChannelHeader{Type: int32(cb.HeaderType_ENDORSER_TRANSACTION), TxId: x.id})
++	return &cb.Envelope{Payload: protoutil.MarshalOrPanic(&cb.Payload{Header: &cb.Header{ChannelHeader: header}, Data: data}), Signature: []byte("signature")}
++}
++
++func txIDs(t *testing.T, block []*cb.Envelope) []string {
++	var ids []string
++	for _, envelope := range block {
++		header, err := protoutil.ChannelHeader(envelope)
++		require.NoError(t, err)
++		ids = append(ids, header.TxId)
++	}
++	return ids
++}
++
++func newCutter(maxMessages uint32) blockcutter.Receiver {
++	config := &mock.OrdererConfig{}
++	config.BatchSizeReturns(&ab.BatchSize{MaxMessageCount: maxMessages, PreferredMaxBytes: 1 << 24})
++	fetcher := &mock.OrdererConfigFetcher{}
++	fetcher.OrdererConfigReturns(config, true)
++	return blockcutter.NewReceiverImpl("ch", fetcher, blockcutter.NewMetrics(&disabled.Provider{}))
++}
++
++func TestConflictOrdering(t *testing.T) {
++	a, b, k := []string{"a"}, []string{"b"}, []string{"k"}
++	for name, c := range map[string]struct {
++		transactions []transaction
++		block        []string
++	}{
++		"reader moves before writer":          {[]transaction{{"W", nil, k}, {"R", k, a}}, []string{"R", "W"}},
++		"updates of one key keep their order": {[]transaction{{"U1", k, k}, {"U2", k, k}}, []string{"U1", "U2"}},
++		"blind writes keep their order":       {[]transaction{{"B1", nil, k}, {"B2", nil, k}}, []string{"B1", "B2"}},
++		"cycle moves one transaction last":    {[]transaction{{"X", a, b}, {"Y", b, a}, {"Z", nil, nil}}, []string{"Z", "X", "Y"}},
++		"most conflicted transaction is last": {[]transaction{{"all", []string{"a", "b", "k"}, []string{"a", "b", "k"}}, {"A", a, a}, {"B", b, b}, {"K", k, k}}, []string{"A", "B", "K", "all"}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			cutter := newCutter(10)
++			for block := 0; block < 2; block++ {
++				var sent []*cb.Envelope
++				for _, x := range c.transactions {
++					sent = append(sent, x.envelope(t))
++					_, pending := cutter.Ordered(sent[len(sent)-1])
++					require.True(t, pending)
++				}
++				cut := cutter.Cut()
++				require.Equal(t, c.block, txIDs(t, cut))
++				require.ElementsMatch(t, sent, cut)
++			}
++		})
++	}
++}
++
++func TestExcessiveConflictsKeepArrivalOrder(t *testing.T) {
++	keys := make([]string, 300)
++	for i := range keys {
++		keys[i] = fmt.Sprintf("key%d", i)
++	}
++	cutter := newCutter(1000)
++	sent := []string{"writer"}
++	cutter.Ordered(transaction{"writer", nil, keys[:1]}.envelope(t))
++	for i := 0; i < 60; i++ {
++		id := fmt.Sprintf("tx%d", i)
++		sent = append(sent, id)
++		cutter.Ordered(transaction{id, keys, keys}.envelope(t))
++	}
++	cutter.Ordered(transaction{"reader", keys[:1], nil}.envelope(t))
++	require.Equal(t, append(sent, "reader"), txIDs(t, cutter.Cut()))
++}
