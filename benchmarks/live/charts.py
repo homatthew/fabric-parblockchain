@@ -63,9 +63,9 @@ class Chart:
 def paired(theme: dict[str, str]) -> Chart:
     runs = {(run["variant"], run["repeat"]): run["valid_per_second"] for run in load("results-paired.jsonl")}
     repeats = sorted({repeat for _, repeat in runs})
-    chart = Chart(theme, 356, "Both changes beat stock Fabric in all six pairs", "Valid transactions per second, heavy contention, 1,200 offered")
+    chart = Chart(theme, 356, "Both changes beat stock Fabric in five of six pairs", "Valid transactions per second, heavy contention, 1,200 offered")
     chart.legend(24, 84, [("stock", "Stock"), ("changed", "Both changes")])
-    left, right, low, high = 90, 660, 350, 700
+    left, right, low, high = 90, 660, 150, 450
     scale = lambda value: left + (value - low) / (high - low) * (right - left)
     for tick in range(low, high + 1, 50):
         chart.line(scale(tick), 102, scale(tick), 316)
@@ -77,7 +77,7 @@ def paired(theme: dict[str, str]) -> Chart:
         chart.line(scale(stock), y, scale(both), y, color="stock", width=2)
         chart.dot(scale(stock), y, "stock")
         chart.dot(scale(both), y, "changed")
-        chart.text(736, y + 4, f"+{both / stock - 1:.0%}", weight=600, anchor="end")
+        chart.text(736, y + 4, f"{both / stock - 1:+.0%}", weight=600, anchor="end")
     return chart
 
 
@@ -85,9 +85,9 @@ def block_contents(theme: dict[str, str]) -> Chart:
     runs = load("results-paired.jsonl")
     chart = Chart(theme, 226, "Far fewer doomed transactions reach a block", "Full transactions that reached a block, median per 20-second run")
     chart.legend(24, 84, [("changed", "Valid"), ("failed", "Failed validation")])
-    left, right, high = 130, 640, 15000
+    left, right, high = 130, 640, 12500
     scale = lambda value: value / high * (right - left)
-    for tick in range(0, high + 1, 5000):
+    for tick in range(0, high + 1, 2500):
         chart.line(left + scale(tick), 102, left + scale(tick), 186)
         chart.text(left + scale(tick), 206, f"{tick:,}", size=12, color="muted", anchor="middle")
     for row, (variant, label) in enumerate([("stock", "Stock"), ("both", "Both changes")]):
@@ -104,8 +104,8 @@ def block_contents(theme: dict[str, str]) -> Chart:
 
 def variants(theme: dict[str, str]) -> Chart:
     runs = [run for run in load("results.jsonl") if run["zipf"] == 1.0]
-    chart = Chart(theme, 478, "The endorser cache does most of the work, once Fabric is overloaded", "Valid transactions per second, heavy contention. Bars are medians; dots are the three runs")
-    left, right, high = 180, 670, 600
+    chart = Chart(theme, 478, "The endorser cache does nearly all of the work", "Valid transactions per second, heavy contention. Bars are medians; dots are the three runs")
+    left, right, high = 180, 670, 400
     scale = lambda value: value / high * (right - left)
     for tick in range(0, high + 1, 100):
         chart.line(left + scale(tick), 76, left + scale(tick), 438)
@@ -125,9 +125,31 @@ def variants(theme: dict[str, str]) -> Chart:
     return chart
 
 
+def attacks(theme: dict[str, str]) -> Chart:
+    chart = Chart(theme, 306, "Attacks no longer lock honest clients out", "Share of honest transactions on the 100 attacked accounts that committed, four runs each")
+    left, right = 250, 670
+    scale = lambda share: share * (right - left)
+    for tick in range(0, 101, 25):
+        chart.line(left + scale(tick / 100), 76, left + scale(tick / 100), 266)
+        chart.text(left + scale(tick / 100), 286, f"{tick}%", size=12, color="muted", anchor="middle")
+    groups = [("results-fake.jsonl", "Fake transactions"), ("results-hold.jsonl", "Requests never submitted")]
+    rows = [("stock", "Stock", "stock"), ("both-before-hardening", "Both changes, first version", "failed"), ("both", "Both changes, now", "changed")]
+    for group, (name, label) in enumerate(groups):
+        top = 92 + group * 98
+        chart.text(24, top, label, weight=600)
+        for row, (variant, variant_label, color) in enumerate(rows):
+            y = top + 10 + row * 22
+            mine = [run for run in load(name) if run["variant"] == variant]
+            share = sum(run["targeted_valid"] for run in mine) / sum(run["targeted_submitted"] for run in mine)
+            chart.text(24, y + 12, variant_label, color="muted")
+            chart.bar(left, y, scale(share), 16, color)
+            chart.text(736, y + 13, f"{share:.0%}", weight=600, anchor="end")
+    return chart
+
+
 def main() -> None:
     OUTPUT.mkdir(exist_ok=True)
-    for draw in (paired, block_contents, variants):
+    for draw in (paired, block_contents, variants, attacks):
         for mode, theme in THEMES.items():
             (OUTPUT / f"{draw.__name__.replace('_', '-')}-{mode}.svg").write_text(draw(theme).svg())
 
