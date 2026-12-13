@@ -4,6 +4,8 @@ A Spring 2020 student research project at the UCSB Distributed Systems Lab on st
 
 The 2020 version had some missing pieces. Those pieces are now filled in and tested on a live Fabric 2.5.16 network.
 
+**Net benefit:** when Fabric is overloaded and many transactions fight over the same keys, it commits 28% more valid transactions per second, and the full transactions that reach a block only to fail drop by 91%. When Fabric is not overloaded, throughput stays the same.
+
 ## The problem and the two ideas
 
 Fabric executes a transaction, endorses it, orders it into a block, and only then validates whether an earlier transaction changed a key it read. When many clients hit the same keys, the network burns time signing, ordering, and shipping transactions that are already doomed.
@@ -13,9 +15,30 @@ This repo pairs two changes:
 1. **Orderer reordering and early abort**, adapted from [Fabric++](https://bigdata.uni-saarland.de/publications/mod485-sharma.pdf): before cutting a block, the orderer reorders transactions so reads precede writes and rejects doomed ones. Each rejected transaction is replaced with a header-only stub so the peer still records a failure and the client gets an answer.
 2. **Endorser cache:** a cache on one peer rejects proposals that read a key with an uncommitted write. Entries clear once the writer commits, or after 5 seconds.
 
+## What comes from ParBlockchain
+
+[ParBlockchain](https://arxiv.org/abs/1902.01457) starts from the observation that Fabric finds conflicts too late, after the work is done. Its orderers work out which transactions in a block conflict, record that as a dependency graph, and send the graph along with the block. Each application has its own executor nodes, which follow the graph: conflicting transactions run in order, and the rest run in parallel.
+
+| ParBlockchain | This project |
+|---|---|
+| Orderers find conflicts inside a block | Same idea, using the read and write sets Fabric already attaches to each transaction |
+| The dependency graph tells executors what can run in parallel | The graph is used inside the orderer to put reads before writes and reject what cannot be saved |
+| Transactions run after ordering, so conflicts wait their turn | Transactions still run before ordering, as in Fabric, so some conflicts have to be rejected |
+| Each application has its own executors | Not built. The closest thing is the endorser cache, where one peer sees every write in flight |
+
+So the borrowed part is finding conflicts early, with a dependency graph in the orderer. Parallel execution was not carried over, because it would mean replacing Fabric's execute-first design. The way the graph is used to reorder a block comes from Fabric++.
+
 ## Results
 
 In six alternating pairs at Zipf 1.0 and 1,200 offered TPS (`benchmarks/live/results-paired.jsonl`), median valid throughput rose from **477 TPS** on stock Fabric to **610 TPS** with both changes (+28%). The patched build won all six pairs, by 22% to 49%.
+
+| Median per 20-second run | Stock | Both changes |
+|---|---|---|
+| Valid transactions | 9,931 | 12,705 |
+| Full transactions that reached a block and failed | 4,218 | 361 |
+| Valid share of full transactions | 70% | 97% |
+
+Transactions rejected early still fail for the client, which has to retry. The benefit is that Fabric spends its time on ones that can succeed.
 
 Across all four variants (`benchmarks/live/results.jsonl`, median of 3 runs per cell, from `python3 benchmarks/live/summarize.py`):
 
@@ -50,7 +73,7 @@ There is no gain at 600 TPS, below saturation. Above saturation, most of the gai
 - Clients whose proposals are rejected must retry.
 - A write that is endorsed but never submitted blocks its key for up to 5 seconds.
 - The cache is a filter, not a guarantee. A few conflicts slip past it, such as when a block commits between simulation and the check, and Fabric's normal validation still catches them.
-- ParBlockchain-style parallel execution was never built, so the repo name promises more than it delivers.
+- There is no ParBlockchain-style parallel execution, so the repo name promises more than it delivers.
 
 ## How to run
 
