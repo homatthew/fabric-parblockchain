@@ -71,7 +71,7 @@ def start_network(variant: str, log: Path) -> None:
     run("./network.sh", "deployCC", "-ccn", "smallbank", "-ccp", str(HERE / "chaincode"), "-ccl", "go", cwd=NETWORK, log=log)
 
 
-def measure(tps: int, zipf: float, seconds: int, accounts: int, log: Path) -> dict[str, float]:
+def measure(tps: int, zipf: float, seconds: int, accounts: int, targeted_accounts: int, log: Path) -> dict[str, float]:
     config = HERE / ".work" / "benchconfig.json"
     config.write_text(json.dumps({
         "test": {
@@ -80,7 +80,7 @@ def measure(tps: int, zipf: float, seconds: int, accounts: int, log: Path) -> di
                 "label": "smallbank",
                 "txDuration": seconds,
                 "rateControl": {"type": "fixed-rate", "opts": {"tps": tps}},
-                "workload": {"module": "caliper/smallbank.js", "arguments": {"accounts": accounts, "zipf": zipf}},
+                "workload": {"module": "caliper/smallbank.js", "arguments": {"accounts": accounts, "zipf": zipf, "targetedAccounts": targeted_accounts}},
             }],
         }
     }))
@@ -113,11 +113,25 @@ def measure(tps: int, zipf: float, seconds: int, accounts: int, log: Path) -> di
     ordered = total(after) - total(before)
     sent = re.findall(r"^\| smallbank\s*\|\s*(\d+)\s*\|\s*(\d+)", log.read_bytes()[started:].decode(), re.M)[-1]
     submitted = sum(map(int, sent))
+    targeted = [json.loads(path.read_text()) for path in (HERE / ".work").glob("targeted-*.json")]
     return {
         "submitted": submitted, "ordered": ordered, "valid": valid, "seconds": round(active, 1),
         "ordered_per_second": round(ordered / active), "valid_per_second": round(valid / active),
         "valid_share_of_block": round(valid / ordered, 3),
+        "targeted_submitted": sum(worker["submitted"] for worker in targeted),
+        "targeted_valid": sum(worker["valid"] for worker in targeted),
     }
+
+
+def start_attack(attack: str) -> subprocess.Popen:
+    process = subprocess.Popen(["node", "caliper/attacker.js", *attack.split(":")], cwd=HERE, stdout=subprocess.PIPE, text=True)
+    time.sleep(3)
+    return process
+
+
+def stop_attack(process: subprocess.Popen) -> dict:
+    process.terminate()
+    return json.loads(process.communicate(timeout=10)[0])
 
 
 def main() -> None:
@@ -129,12 +143,14 @@ def main() -> None:
     parser.add_argument("--block-size", type=int, default=100)
     parser.add_argument("--batch-timeout", default="1s")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--attack", metavar="{fake,hold}:PER_SECOND:ACCOUNTS")
     parser.add_argument("--output", type=Path, default=HERE / "results.jsonl")
     args = parser.parse_args()
     if shutil.which("docker") is None:
         parser.error("docker is required")
 
     log = HERE / ".work" / "run.log"
+    targeted_accounts = int(args.attack.split(":")[2]) if args.attack else 100
     configure(args.block_size, args.batch_timeout)
     for repeat in range(args.repeats):
         for variant in args.variants if repeat % 2 == 0 else args.variants[::-1]:
@@ -143,7 +159,12 @@ def main() -> None:
                 for load in args.loads:
                     zipf, tps = float(load.split(":")[0]), int(load.split(":")[1])
                     cell = {"variant": variant, "zipf": zipf, "tps": tps, "repeat": repeat}
-                    cell.update(measure(tps, zipf, args.seconds, args.accounts, log))
+                    attacker = start_attack(args.attack) if args.attack else None
+                    try:
+                        cell.update(measure(tps, zipf, args.seconds, args.accounts, targeted_accounts, log))
+                    finally:
+                        if attacker:
+                            cell.update(attack=args.attack, attacker=stop_attack(attacker))
                     print(json.dumps(cell), flush=True)
                     with args.output.open("a") as out:
                         out.write(json.dumps(cell) + "\n")
